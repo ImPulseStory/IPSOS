@@ -5,5 +5,6 @@
 #include "../terminal/terminal.h"
 
 void run(const char* file);
+void editor_poll(void);
 
 #endif

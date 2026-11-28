@@ -18,8 +18,9 @@
 #define STATUS_ERR     0x01
 
 int ata_init(void);
-void read_sector(unsigned int target_address, unsigned int LBA, unsigned char sector_count);
-void ata_write_sector(unsigned int LBA, uint8_t* buffer, unsigned char target_sector);
+int read_sector(unsigned int target_address, unsigned int LBA, unsigned char sector_count);
+int ata_write_sector(unsigned int LBA, uint8_t* buffer, unsigned char sector_count);
+int ata_flush_cache(void);
 void ata_identify(uint16_t* buffer);
 
 #endif

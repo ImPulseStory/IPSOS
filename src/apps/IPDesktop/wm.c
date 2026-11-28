@@ -4,6 +4,7 @@
 
 #define WINDOW_BACKGROUND 0x00101010u
 #define WINDOW_TITLEBAR   0x00263A52u
+#define WINDOW_TITLEBAR_FOCUSED 0x00345678u
 #define WINDOW_BORDER     0x00AAB7C4u
 #define WINDOW_TITLE      0x00FFFFFFu
 #define WINDOW_CLOSE      0x00C84A4Au
@@ -99,7 +100,9 @@ static void wm_draw_in_region(Window_t *window, int rx, int ry, int rw, int rh)
     if (!window || !window->visible || window->w <= 0 || window->h <= 0) return;
 
     gfx_draw_rect(window->x, window->y, window->w, window->h, WINDOW_BACKGROUND);
-    gfx_draw_rect(window->x, window->y, window->w, WM_TITLEBAR_HEIGHT, WINDOW_TITLEBAR);
+    gfx_draw_rect(window->x, window->y, window->w, WM_TITLEBAR_HEIGHT,
+                  (window_count > 0 && window_order[window_count - 1] == window)
+                      ? WINDOW_TITLEBAR_FOCUSED : WINDOW_TITLEBAR);
     gfx_draw_rect_outline(window->x, window->y, window->w, window->h, WINDOW_BORDER);
 
     if (window->title && window->w > 28) {
@@ -229,6 +232,22 @@ void wm_focus(Window_t *window)
     desktop_invalidate();
 }
 
+
+Window_t *wm_get_focused_window(void)
+{
+    Window_t *focused = 0;
+    uint32_t flags = wm_irq_save();
+    for (int i = window_count - 1; i >= 0; --i) {
+        Window_t *window = window_order[i];
+        if (window && window->visible && !window->closed) {
+            focused = window;
+            break;
+        }
+    }
+    wm_irq_restore(flags);
+    return focused;
+}
+
 void wm_close(Window_t *window)
 {
     if (!window)
@@ -285,6 +304,8 @@ void wm_destroy(Window_t *window)
     window->closed = 1;
     window->render_content = 0;
     window->render_gl_content = 0;
+    window->key_handler = 0;
+    window->mouse_handler = 0;
     window->title = 0;
     for (int i = 0; i < window_count; ++i)
         window_order[i]->z = i;
@@ -340,6 +361,8 @@ Window_t *wm_create(int x, int y, int w, int h, const char *title, int visible)
     window->closed = 0;
     window->render_content = 0;
     window->render_gl_content = 0;
+    window->key_handler = 0;
+    window->mouse_handler = 0;
 
     window_order[window_count] = window;
     ++window_count;
@@ -360,6 +383,14 @@ void wm_set_renderer(Window_t *window, WindowRenderFn renderer)
     window->render_content = renderer;
     desktop_invalidate_rect(window->x + 1, window->y + WM_TITLEBAR_HEIGHT,
                             window->w - 2, window->h - WM_TITLEBAR_HEIGHT - 1);
+}
+
+
+void wm_set_input_handlers(Window_t *window, WindowKeyFn key_handler, WindowMouseFn mouse_handler)
+{
+    if (!window) return;
+    window->key_handler = key_handler;
+    window->mouse_handler = mouse_handler;
 }
 
 void wm_resize(Window_t *window, int w, int h)
@@ -442,6 +473,11 @@ void wm_handle_mouse(int x, int y, int buttons)
                     drag_offset_x = x - window->x;
                     drag_offset_y = y - window->y;
                 }
+            } else if (window->mouse_handler) {
+                window->mouse_handler(window,
+                                      x - window->x - 1,
+                                      y - window->y - WM_TITLEBAR_HEIGHT,
+                                      buttons);
             }
             break;
         }

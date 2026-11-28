@@ -6,7 +6,7 @@
 #include "../../include/keyboard.h"
 #include "../../include/ipsfs.h"
 
-#define EDIT_BUFFER_SIZE 8192
+#define EDIT_BUFFER_SIZE (64u * 1024u)
 #define EDIT_PATH_SIZE  256
 #define EDIT_LINE_HEIGHT 16
 #define EDIT_GUTTER      48
@@ -192,7 +192,7 @@ static void editor_render(Window_t *window) {
             gfx_draw_char(x + EDIT_GUTTER - 12 - d * 8, row_y, number[digits - 1 - d], C_MUTED);
         draw_line_text(x + EDIT_GUTTER, row_y, pos, end);
 
-        if (line_no == (int)cursor_line) {
+        if (line_no == (int)cursor_line && wm_get_focused_window() == window) {
             int cx = x + EDIT_GUTTER + (int)cursor_col * 8;
             if (cx < x + w - 2) {
                 if (editor_overwrite && editor_cursor < editor_len && editor_buf[editor_cursor] != '\n')
@@ -237,7 +237,8 @@ static void editor_invalidate(void) {
 }
 static void editor_save(void) {
     int result = ips_write_file(editor_path, editor_buf, editor_len);
-    if (result == (int)editor_len) {
+    /* ips_write_file() returns 0 on success and -1 on failure. */
+    if (result == 0) {
         editor_dirty = 0;
         editor_saved_ok = 1;
         editor_confirm_close = 0;
@@ -267,6 +268,144 @@ static void editor_delete_forward(void) {
     editor_buf[editor_len] = 0;
     editor_dirty = 1;
 }
+static int editor_pair_for(char opener, char *closer)
+{
+    switch (opener) {
+        case '{': *closer = '}'; return 1;
+        case '(': *closer = ')'; return 1;
+        case '[': *closer = ']'; return 1;
+        case '"': *closer = '"'; return 1;
+        case '\'': *closer = '\''; return 1;
+        default: return 0;
+    }
+}
+
+static uint32_t editor_indent_end(uint32_t start, uint32_t end)
+{
+    while (start < end && (editor_buf[start] == ' ' || editor_buf[start] == '\t'))
+        ++start;
+    return start;
+}
+
+static void editor_insert_force(char c)
+{
+    int old_overwrite = editor_overwrite;
+    editor_overwrite = 0;
+    editor_insert(c);
+    editor_overwrite = old_overwrite;
+}
+
+static void editor_insert_text_force(const char *text, uint32_t length)
+{
+    for (uint32_t i = 0; i < length; ++i)
+        editor_insert_force(text[i]);
+}
+
+static void editor_handle_enter(void)
+{
+    uint32_t start = line_start(editor_buf, editor_cursor);
+    uint32_t indent_end = editor_indent_end(start, editor_cursor);
+    uint32_t indent_len = indent_end - start;
+    char indent[EDIT_PATH_SIZE];
+    uint32_t copy_len = indent_len;
+    int between_braces = editor_cursor > 0 && editor_cursor < editor_len &&
+                         editor_buf[editor_cursor - 1] == '{' &&
+                         editor_buf[editor_cursor] == '}';
+    int add_level = 0;
+
+    if (copy_len >= sizeof(indent)) copy_len = sizeof(indent) - 1;
+    for (uint32_t i = 0; i < copy_len; ++i) indent[i] = editor_buf[start + i];
+
+    if (!between_braces && editor_cursor > start) {
+        uint32_t p = editor_cursor;
+        while (p > start && (editor_buf[p - 1] == ' ' || editor_buf[p - 1] == '\t')) --p;
+        if (p > start && (editor_buf[p - 1] == '{' || editor_buf[p - 1] == ':'))
+            add_level = 1;
+    }
+
+    editor_insert_force('\n');
+    editor_insert_text_force(indent, copy_len);
+    if (between_braces) {
+        uint32_t inner_cursor;
+        for (int i = 0; i < 4; ++i) editor_insert_force(' ');
+        inner_cursor = editor_cursor;
+        editor_insert_force('\n');
+        editor_insert_text_force(indent, copy_len);
+        /* Put the caret on the indented body line, before the auto-created
+           closing brace line. */
+        editor_cursor = inner_cursor;
+    } else if (add_level) {
+        for (int i = 0; i < 4; ++i) editor_insert_force(' ');
+    }
+}
+
+static void editor_handle_typed_char(char c)
+{
+    char closer;
+
+    /* If the matching closer was inserted automatically, move over it.
+       For a brace pair opened with Enter, the closer is on the next line. */
+    if ((c == '}' || c == ')' || c == ']' || c == '\'' || c == '"') &&
+        editor_cursor < editor_len && editor_buf[editor_cursor] == c) {
+        ++editor_cursor;
+        return;
+    }
+    if (c == '}') {
+        uint32_t look = editor_cursor;
+        while (look < editor_len && (editor_buf[look] == ' ' ||
+               editor_buf[look] == '\t' || editor_buf[look] == '\n'))
+            ++look;
+        if (look < editor_len && editor_buf[look] == '}') {
+            editor_cursor = look + 1;
+            return;
+        }
+    }
+
+    /* Dedent a line when its first non-whitespace character is a closing brace. */
+    if (c == '}') {
+        uint32_t start = line_start(editor_buf, editor_cursor);
+        int only_indent = 1;
+        for (uint32_t i = start; i < editor_cursor; ++i)
+            if (editor_buf[i] != ' ' && editor_buf[i] != '\t') { only_indent = 0; break; }
+        if (only_indent) {
+            int removed = 0;
+            while (editor_cursor > start && removed < 4) {
+                char prev = editor_buf[editor_cursor - 1];
+                if (prev == '\t') {
+                    --editor_cursor;
+                    editor_delete_forward();
+                    removed = 4;
+                } else if (prev == ' ') {
+                    --editor_cursor;
+                    editor_delete_forward();
+                    ++removed;
+                } else break;
+            }
+        }
+    }
+
+    editor_insert_force(c);
+    if (editor_pair_for(c, &closer)) {
+        editor_insert_force(closer);
+        --editor_cursor; /* leave the caret between the pair */
+    }
+}
+
+static void editor_handle_backspace(void)
+{
+    char expected = 0;
+    if (!editor_cursor) return;
+    if (editor_pair_for(editor_buf[editor_cursor - 1], &expected) &&
+        editor_cursor < editor_len && editor_buf[editor_cursor] == expected) {
+        --editor_cursor;
+        editor_delete_forward();
+        editor_delete_forward();
+        return;
+    }
+    --editor_cursor;
+    editor_delete_forward();
+}
+
 static void editor_ensure_cursor_visible(void) {
     uint32_t ln = line_number_at(editor_cursor);
     int h = editor_window ? editor_window->h - 23 : 600;
@@ -276,94 +415,167 @@ static void editor_ensure_cursor_visible(void) {
     else if (ln > editor_scroll + visible) editor_scroll = ln - visible;
 }
 
-void run(const char *file) {
-    uint32_t path_len = 0, loaded = 0;
-    if (!file) return;
-    while (file[path_len] && path_len < EDIT_PATH_SIZE - 1) {
-        editor_path[path_len] = file[path_len];
-        ++path_len;
-    }
-    editor_path[path_len] = 0;
-    memset(editor_buf, 0, sizeof(editor_buf));
-    editor_len = editor_cursor = editor_scroll = 0;
-    editor_dirty = editor_overwrite = editor_confirm_close = editor_help = 0;
-    editor_saved_ok = 1;
-    ips_read_file(editor_path, editor_buf, EDIT_BUFFER_SIZE - 1, &loaded);
-    if (loaded >= EDIT_BUFFER_SIZE) loaded = EDIT_BUFFER_SIZE - 1;
-    editor_len = loaded;
-    editor_buf[editor_len] = 0;
-
-    int sw = (int)gfx_width(), sh = (int)gfx_height();
-    int ww = sw > 1000 ? 900 : sw - 40;
-    int wh = sh > 700 ? 620 : sh - 60;
-    if (ww < 320) ww = sw;
-    if (wh < 240) wh = sh;
-    editor_window = wm_create((sw - ww) / 2, (sh - wh) / 2, ww, wh, editor_path, 1);
-    if (!editor_window) {
-        term_print("edit: unable to create editor window\n");
+static void editor_key_event(Window_t *window, int key)
+{
+    if (!window || window != editor_window || window->closed)
         return;
-    }
-    wm_set_renderer(editor_window, editor_render);
-    editor_invalidate();
 
-    while (editor_window && !editor_window->closed) {
-        int key = get_key();
-        if (!key) continue;
-        if (key == KEY_F2) {
-            editor_save();
-        } else if (key == KEY_F1) {
-            editor_help = !editor_help;
-        } else if (key == KEY_ESC) {
-            if (editor_dirty && !editor_confirm_close) {
-                editor_confirm_close = 1;
-            } else {
-                wm_destroy(editor_window);
-                editor_window = 0;
-                break;
-            }
-        } else if (key == KEY_LEFT) {
-            if (editor_cursor) --editor_cursor;
-        } else if (key == KEY_RIGHT) {
-            if (editor_cursor < editor_len) ++editor_cursor;
-        } else if (key == KEY_UP) {
-            editor_cursor = move_vertical(editor_cursor, -1);
-        } else if (key == KEY_DOWN) {
-            editor_cursor = move_vertical(editor_cursor, 1);
-        } else if (key == KEY_HOME) {
-            editor_cursor = line_start(editor_buf, editor_cursor);
-        } else if (key == KEY_END) {
-            editor_cursor = line_end(editor_buf, editor_cursor, editor_len);
-        } else if (key == KEY_PAGE_UP || key == KEY_PAGE_DOWN) {
-            int h = editor_window->h - 23;
-            int rows = (h - EDIT_TOPBAR - EDIT_STATUSBAR) / EDIT_LINE_HEIGHT;
-            if (rows < 1) rows = 1;
-            for (int i = 0; i < rows; ++i)
-                editor_cursor = move_vertical(editor_cursor, key == KEY_PAGE_UP ? -1 : 1);
-        } else if (key == KEY_BACKSPACE) {
-            if (editor_cursor) {
-                --editor_cursor;
-                editor_delete_forward();
-            }
-        } else if (key == KEY_DELETE) {
-            editor_delete_forward();
-        } else if (key == KEY_INSERT) {
-            editor_overwrite = !editor_overwrite;
-        } else if (key == KEY_ENTER) {
-            editor_insert('\n');
-        } else if (key == KEY_TAB) {
-            for (int i = 0; i < 4; ++i) editor_insert(' ');
-        } else if (key >= 32 && key <= 126) {
-            editor_insert((char)key);
+    if (key == KEY_F2) {
+        editor_save();
+    } else if (key == KEY_F1) {
+        editor_help = !editor_help;
+    } else if (key == KEY_ESC) {
+        if (editor_dirty && !editor_confirm_close) {
+            editor_confirm_close = 1;
+        } else {
+            wm_destroy(editor_window);
+            editor_window = 0;
+            return;
         }
-        editor_ensure_cursor_visible();
-        editor_invalidate();
+    } else if (key == KEY_LEFT) {
+        if (editor_cursor) --editor_cursor;
+    } else if (key == KEY_RIGHT) {
+        if (editor_cursor < editor_len) ++editor_cursor;
+    } else if (key == KEY_UP) {
+        editor_cursor = move_vertical(editor_cursor, -1);
+    } else if (key == KEY_DOWN) {
+        editor_cursor = move_vertical(editor_cursor, 1);
+    } else if (key == KEY_HOME) {
+        editor_cursor = line_start(editor_buf, editor_cursor);
+    } else if (key == KEY_END) {
+        editor_cursor = line_end(editor_buf, editor_cursor, editor_len);
+    } else if (key == KEY_PAGE_UP || key == KEY_PAGE_DOWN) {
+        int h = editor_window->h - 23;
+        int rows = (h - EDIT_TOPBAR - EDIT_STATUSBAR) / EDIT_LINE_HEIGHT;
+        if (rows < 1) rows = 1;
+        for (int i = 0; i < rows; ++i)
+            editor_cursor = move_vertical(editor_cursor, key == KEY_PAGE_UP ? -1 : 1);
+    } else if (key == KEY_BACKSPACE || key == '\b') {
+        editor_handle_backspace();
+    } else if (key == KEY_DELETE) {
+        editor_delete_forward();
+    } else if (key == KEY_INSERT) {
+        editor_overwrite = !editor_overwrite;
+    } else if (key == KEY_ENTER || key == '\n') {
+        editor_handle_enter();
+    } else if (key == KEY_TAB || key == '\t') {
+        for (int i = 0; i < 4; ++i) editor_insert(' ');
+    } else if (key >= 32 && key <= 126) {
+        editor_handle_typed_char((char)key);
     }
-    if (editor_window) {
-        /* The window-manager close button cannot ask for confirmation here;
-           save on that path so a mouse close never silently loses edits. */
-        if (editor_window->closed && editor_dirty)
+
+    editor_ensure_cursor_visible();
+    editor_invalidate();
+}
+
+static void editor_mouse_event(Window_t *window, int client_x, int client_y, int buttons)
+{
+    uint32_t line_no, pos, end;
+    uint32_t target_col;
+    int text_y;
+    (void)buttons;
+
+    if (!window || window != editor_window || window->closed)
+        return;
+    if (client_y < EDIT_TOPBAR || client_x < EDIT_GUTTER)
+        return;
+
+    text_y = client_y - EDIT_TOPBAR;
+    if (text_y < 0 || text_y >= window->h - 23 - EDIT_TOPBAR - EDIT_STATUSBAR)
+        return;
+
+    line_no = editor_scroll + (uint32_t)(text_y / EDIT_LINE_HEIGHT) + 1u;
+    pos = line_start_by_number(line_no);
+    end = line_end(editor_buf, pos, editor_len);
+    target_col = (uint32_t)((client_x - EDIT_GUTTER) / 8);
+
+    editor_cursor = pos;
+    while (editor_cursor < end && target_col) {
+        uint32_t width = editor_buf[editor_cursor] == '\t'
+            ? 4u - (column_at(editor_cursor) & 3u) : 1u;
+        if (width > target_col) break;
+        target_col -= width;
+        ++editor_cursor;
+    }
+
+    editor_ensure_cursor_visible();
+    editor_invalidate();
+}
+
+void editor_poll(void)
+{
+    if (editor_window && editor_window->closed) {
+        /* Clicking the window close button saves dirty text rather than
+           silently discarding it. ESC twice remains the explicit discard path. */
+        if (editor_dirty)
             editor_save();
         wm_destroy(editor_window);
         editor_window = 0;
     }
 }
+
+void run(const char *file)
+{
+    uint32_t path_len = 0, loaded = 0, file_size = 0;
+    int sw, sh, ww, wh;
+
+    if (!file) return;
+    if (editor_window && !editor_window->closed) {
+        wm_focus(editor_window);
+        return;
+    }
+
+    while (file[path_len] && path_len < EDIT_PATH_SIZE - 1) {
+        editor_path[path_len] = file[path_len];
+        ++path_len;
+    }
+    editor_path[path_len] = 0;
+    if (file[path_len]) {
+        term_print("edit: path is too long\n");
+        return;
+    }
+
+    /* Check the file size before reading. The FAT32 API rejects files larger
+       than the supplied buffer; ignoring that error used to open them as
+       empty documents, risking accidental truncation on save. */
+    if (ips_stat_path(editor_path, NULL, &file_size) != 0) {
+        term_print("edit: cannot find or stat file\n");
+        return;
+    }
+    if (file_size >= EDIT_BUFFER_SIZE) {
+        term_print("edit: file is larger than the 64 KiB editor limit\n");
+        return;
+    }
+
+    memset(editor_buf, 0, sizeof(editor_buf));
+    editor_len = editor_cursor = editor_scroll = 0;
+    editor_dirty = editor_overwrite = editor_confirm_close = editor_help = 0;
+    editor_saved_ok = 1;
+    if (ips_read_file(editor_path, editor_buf, EDIT_BUFFER_SIZE - 1, &loaded) != 0 ||
+        loaded != file_size) {
+        term_print("edit: failed to read file; original file was not changed\n");
+        return;
+    }
+    editor_len = loaded;
+    editor_buf[editor_len] = 0;
+
+    sw = (int)gfx_width();
+    sh = (int)gfx_height();
+    ww = sw > 1000 ? 900 : sw - 40;
+    wh = sh > 700 ? 620 : sh - 60;
+    if (ww < 320) ww = sw;
+    if (wh < 240) wh = sh;
+
+    editor_window = wm_create((sw - ww) / 2, (sh - wh) / 2,
+                              ww, wh, editor_path, 1);
+    if (!editor_window) {
+        term_print("edit: unable to create editor window\n");
+        return;
+    }
+
+    wm_set_renderer(editor_window, editor_render);
+    wm_set_input_handlers(editor_window, editor_key_event, editor_mouse_event);
+    wm_focus(editor_window);
+    editor_invalidate();
+}
+

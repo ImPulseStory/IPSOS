@@ -1930,6 +1930,10 @@ static void tcc_add_linker_symbols(TCCState *s1)
     set_linker_sym(s1, "_etext", text_section, 0);
     set_linker_sym(s1, "_edata", data_section, 0);
     set_linker_sym(s1, "_end", bss_section, 0);
+    /* Kernel-specific aliases also emitted by the GNU linker script. */
+    set_global_sym(s1, "__bss_start", bss_section, 0);
+    set_global_sym(s1, "__bss_end", bss_section, -1);
+    set_global_sym(s1, "kernel_end", bss_section, -1);
 #if TARGETOS_OpenBSD
     set_global_sym(s1, "__executable_start", NULL, ELF_START_ADDR);
 #endif
@@ -2493,6 +2497,11 @@ static int layout_sections(TCCState *s1, int *sec_order, struct dyn_inf *d)
                 align = s_align - 1;
             }
         }
+
+        /* Keep the kernel's zero-filled .bss above the real-mode load area.
+           This is a deliberately small extension to TCC's internal linker. */
+        if (s1->has_bss_addr && !strcmp(s->name, ".bss") && addr < s1->bss_addr)
+            addr = s1->bss_addr;
 
         tmp = addr;
         addr = (addr + align) & ~align;

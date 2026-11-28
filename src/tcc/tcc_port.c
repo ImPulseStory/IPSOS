@@ -22,8 +22,6 @@
 #include <stdint.h>
 
 extern int errno;
-extern const unsigned char _binary_build_tcc_headers_tar_start[];
-extern const unsigned char _binary_build_tcc_headers_tar_end[];
 extern long long __divdi3(long long, long long);
 extern long long __moddi3(long long, long long);
 extern unsigned long long __udivdi3(unsigned long long, unsigned long long);
@@ -41,88 +39,6 @@ extern long long __fixdfdi(double);
 extern unsigned long long __fixunsxfdi(long double);
 extern long long __fixxfdi(long double);
 extern void *alloca(unsigned int size);
-
-static int tcc_headers_ready;
-
-static unsigned long tcc_tar_octal(const unsigned char *field, size_t length)
-{
-    unsigned long value = 0;
-    size_t i = 0;
-    while (i < length && (field[i] == ' ' || field[i] == '\0'))
-        ++i;
-    for (; i < length && field[i] >= '0' && field[i] <= '7'; ++i)
-        value = (value << 3) + (unsigned long)(field[i] - '0');
-    return value;
-}
-
-static int tcc_install_headers(void)
-{
-    const unsigned char *archive = _binary_build_tcc_headers_tar_start;
-    const unsigned char *archive_end = _binary_build_tcc_headers_tar_end;
-    size_t archive_size = (size_t)(archive_end - archive);
-    size_t offset = 0;
-
-    if (tcc_headers_ready)
-        return 0;
-
-    ips_mkdir("/include");
-    ips_mkdir("/include/sys");
-    ips_mkdir("/include/tcc");
-
-    while (offset + 512u <= archive_size) {
-        const unsigned char *header = archive + offset;
-        const unsigned char *data = header + 512u;
-        unsigned long file_size = tcc_tar_octal(header + 124u, 12u);
-        char name[256];
-        char target[256];
-        size_t name_length = strnlen((const char *)header, 100u);
-        size_t prefix_length = strnlen((const char *)header + 345u, 155u);
-        size_t target_length;
-
-        if (!name_length || header[0] == 0)
-            break;
-        if (name_length >= sizeof(name))
-            return -1;
-
-        memcpy(name, header, name_length);
-        name[name_length] = '\0';
-
-        if (prefix_length) {
-            if (prefix_length + name_length + 2u >= sizeof(name))
-                return -1;
-            memmove(name + prefix_length + 1u, name, name_length + 1u);
-            memcpy(name, header + 345u, prefix_length);
-            name[prefix_length] = '/';
-            name_length += prefix_length + 1u;
-        }
-
-        if (name_length >= 2u && name[0] == '.' && name[1] == '/') {
-            memmove(name, name + 2u, name_length - 1u);
-            name_length -= 2u;
-        }
-
-        if ((header[156] == '\0' || header[156] == '0') &&
-            name_length && name[name_length - 1u] != '/') {
-            target_length = 9u + name_length;
-            if (target_length + 1u > sizeof(target))
-                return -1;
-            memcpy(target, "/include/", 9u);
-            memcpy(target + 9u, name, name_length + 1u);
-
-            if (ips_resolve_path(target) < 0)
-                ips_create_file(target);
-            if (ips_write_file(target, data, (uint32_t)file_size) < 0)
-                return -1;
-        }
-
-        offset += 512u + ((file_size + 511u) / 512u) * 512u;
-        if (offset > archive_size)
-            return -1;
-    }
-
-    tcc_headers_ready = 1;
-    return 0;
-}
 
 static void *ips_tcc_reallocator(void *ptr, unsigned long size)
 {
@@ -854,11 +770,6 @@ int ips_tcc_compile(const char *arguments)
     if (!have_output || !source_count)
         goto invalid_arguments;
 
-    if (tcc_install_headers() < 0) {
-        term_print("TCC: cannot install headers\n");
-        goto cleanup;
-    }
-
     if (tcc_append_option(workspace->options, sizeof(workspace->options), "-nostdinc") != 0 ||
         tcc_append_option(workspace->options, sizeof(workspace->options), "-nostdlib") != 0 ||
         tcc_append_option(workspace->options, sizeof(workspace->options), "-static") != 0 ||
@@ -877,16 +788,18 @@ int ips_tcc_compile(const char *arguments)
     }
 
     tcc_set_error_func(state, NULL, tcc_error);
-    tcc_set_lib_path(state, "/tcc");
+    tcc_set_lib_path(state, "/src/IPSOS/src/tcc/tinycc");
 
     if (tcc_set_options(state, workspace->options) < 0 ||
         tcc_set_output_type(state, TCC_OUTPUT_EXE) < 0)
         goto cleanup;
 
+    tcc_add_include_path(state, "/src/IPSOS/src/include");
+    tcc_add_include_path(state, "/src/IPSOS/src/tcc/tinycc/include");
+    tcc_add_include_path(state, "/src/IPSOS/src/tcc/tinycc");
     tcc_add_include_path(state, "/include");
     tcc_add_include_path(state, "/include/tcc");
-    tcc_add_include_path(state, "/sys");
-    tcc_add_library_path(state, "/sys");
+    tcc_add_library_path(state, "/src/IPSOS/src/tcc/tinycc");
     tcc_add_library_path(state, "/lib");
 
     for (int i = 0; i < include_count; ++i)
@@ -927,3 +840,102 @@ cleanup:
     return result;
 }
 
+
+
+static void tcc_add_kernel_include_paths(TCCState *state)
+{
+    tcc_add_include_path(state, "/src/IPSOS/src/include");
+    tcc_add_include_path(state, "/src/IPSOS/src/tcc/tinycc/include");
+    tcc_add_include_path(state, "/src/IPSOS/src/tcc/tinycc");
+}
+
+int ips_tcc_compile_object(const char *source_path, const char *object_path)
+{
+    TCCState *state;
+    int result = -1;
+    const char *base_options =
+        "-m32 -O1 -std=gnu99 -ffreestanding -fno-stack-protector -fno-pic -fno-pie "
+        "-fno-builtin -nostdinc -DIPSOS_SELFHOST -I/src/IPSOS/src/include "
+        "-I/src/IPSOS/src/tcc/tinycc/include -I/src/IPSOS/src/tcc/tinycc";
+    char options[512];
+    size_t used;
+    const char *special = source_path ? source_path : "";
+
+    if (!source_path || !object_path)
+        return -1;
+
+    tcc_set_realloc(ips_tcc_reallocator);
+    state = tcc_new();
+    if (!state)
+        return -1;
+    tcc_set_error_func(state, NULL, tcc_error);
+    tcc_set_lib_path(state, "/src/IPSOS/src/tcc/tinycc");
+
+    used = strlen(base_options);
+    memcpy(options, base_options, used + 1u);
+    if (strstr(special, "/libtcc.c")) {
+        const char *extra = " -DONE_SOURCE=1 -DIPSOS -DTCC_TARGET_I386 -DCONFIG_TCC_STATIC "
+                            "-DCONFIG_TCC_SEMLOCK=0 -DCONFIG_TCC_BACKTRACE=0 "
+                            "-DCONFIG_TCC_BCHECK=0 -DCONFIG_TCC_PREDEFS=1";
+        size_t n = strlen(extra);
+        if (used + n + 1u >= sizeof(options)) goto done;
+        memcpy(options + used, extra, n + 1u);
+        used += n;
+    }
+    if (strstr(special, "/builtin.c") || strstr(special, "/stdatomic.c")) {
+        const char *undef = " -U__TINYC__";
+        size_t n = strlen(undef);
+        if (used + n + 1u >= sizeof(options)) goto done;
+        memcpy(options + used, undef, n + 1u);
+    }
+
+    if (tcc_set_options(state, options) < 0 ||
+        tcc_set_output_type(state, TCC_OUTPUT_OBJ) < 0)
+        goto done;
+    tcc_add_kernel_include_paths(state);
+    if (tcc_add_file(state, source_path) < 0)
+        goto done;
+    if (tcc_output_file(state, object_path) < 0)
+        goto done;
+    result = 0;
+
+done:
+    tcc_delete(state);
+    return result;
+}
+
+int ips_tcc_link_kernel(const char *const *object_paths, int object_count,
+                        const char *output_path)
+{
+    TCCState *state;
+    int result = -1;
+    const char *options =
+        "-m32 -nostdlib -static -fno-pic -fno-pie "
+        "-Wl,-nostdlib -Wl,-e,_start -Wl,-Ttext=0x10100 -Wl,-Tbss=0x00100000";
+
+    if (!object_paths || object_count <= 0 || object_count > 96 || !output_path)
+        return -1;
+
+    tcc_set_realloc(ips_tcc_reallocator);
+    state = tcc_new();
+    if (!state)
+        return -1;
+    tcc_set_error_func(state, NULL, tcc_error);
+    tcc_set_lib_path(state, "/src/IPSOS/src/tcc/tinycc");
+
+    if (tcc_set_options(state, options) < 0 ||
+        tcc_set_output_type(state, TCC_OUTPUT_EXE) < 0)
+        goto done;
+
+    for (int i = 0; i < object_count; ++i) {
+        if (!object_paths[i] || tcc_add_file(state, object_paths[i]) < 0)
+            goto done;
+    }
+    if (tcc_output_file(state, output_path) < 0)
+        goto done;
+    result = 0;
+
+done:
+    tcc_delete(state);
+    return result;
+}

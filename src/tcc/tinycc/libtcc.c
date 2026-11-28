@@ -1446,6 +1446,9 @@ static int tcc_set_linker(TCCState *s, const char *optarg)
         } else if (link_option(&o, "image-base=|Ttext=")) {
             s->text_addr = strtoull(o.arg, &end, 16);
             s->has_text_addr = 1;
+        } else if (link_option(&o, "Tbss=")) {
+            s->bss_addr = strtoull(o.arg, &end, 16);
+            s->has_bss_addr = 1;
         } else if (link_option(&o, "init=")) {
             tcc_set_str(&s->init_symbol, o.arg);
             ignoring = 1;

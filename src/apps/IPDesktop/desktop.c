@@ -8,6 +8,7 @@ static volatile int desktop_dirty = 1;
 static int cursor_x = -1;
 static int cursor_y = -1;
 static int desktop_started = 0;
+static volatile int desktop_enabled = 0;
 static int cursor_saved = 0;
 static uint32_t cursor_underlay[CURSOR_SIZE * CURSOR_SIZE];
 
@@ -82,22 +83,38 @@ void desktop_invalidate_rect(int x, int y, int width, int height) {
 }
 
 void desktop_run(void) {
-    if (desktop_started)
-        return;
-
+    desktop_enabled = 1;
     desktop_init();
-    if (task_create(desktop_update, 0) != 0)
-        desktop_started = 1;
+
+    if (!desktop_started) {
+        if (task_create(desktop_update, 0) != 0)
+            desktop_started = 1;
+        else
+            desktop_enabled = 0;
+    }
+}
+
+void desktop_suspend(void) {
+    desktop_enabled = 0;
 }
 
 void desktop_update(void *arg) {
     (void)arg;
 
     for (;;) {
-        int x = get_mouse_x();
-        int y = get_mouse_y();
+        int x;
+        int y;
+        int dirty;
+
+        if (!desktop_enabled) {
+            task_sleep(10);
+            continue;
+        }
+
+        x = get_mouse_x();
+        y = get_mouse_y();
         wm_handle_mouse(x, y, get_mouse_buttons());
-        int dirty = take_desktop_dirty();
+        dirty = take_desktop_dirty();
 
         if (gfx_cursor_hardware_ready()) {
             if (dirty) {

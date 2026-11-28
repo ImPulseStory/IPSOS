@@ -149,7 +149,16 @@ static void asm_expr_unary(TCCState *s1, ExprValue *pe)
     switch(tok) {
     case TOK_PPNUM:
         p = tokc.str.data;
-        n = strtoull(p, (char **)&p, 0);
+        {
+            const char *number_start = p;
+            n = strtoull(p, (char **)&p, 0);
+            /* Be robust against freestanding strtoull implementations that
+               incorrectly report a lone decimal zero as no conversion. */
+            if (p == number_start && *number_start == '0') {
+                n = 0;
+                p = number_start + 1;
+            }
+        }
         if (*p == 'b' || *p == 'f') {
             /* backward or forward label */
             label = asm_get_local_label_name(s1, n);

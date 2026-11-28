@@ -10,7 +10,7 @@
 #include <stddef.h>
 
 #define IPS_FILE_MAGIC 0x49504649u
-#define IPS_FILE_LIMIT (BLOCK_SIZE * DIRECT_BLOCKS)
+#define IPS_FILE_LIMIT IPSFS_MAX_FILE_SIZE
 #define IPS_F_READ 0x01u
 #define IPS_F_WRITE 0x02u
 #define IPS_F_APPEND 0x04u
@@ -196,6 +196,8 @@ FILE *fopen(const char *path, const char *mode)
     char full_path[256];
     ips_file_t *file;
     uint32_t file_size = 0;
+    uint32_t capacity;
+    uint8_t type = TYPE_FILE;
     uint32_t flags = 0;
     int exists;
     int create_mode;
@@ -207,81 +209,54 @@ FILE *fopen(const char *path, const char *mode)
         return NULL;
     }
 
-    if (mode[0] == 'r')
-        flags |= IPS_F_READ;
-    else if (mode[0] == 'w')
-        flags |= IPS_F_WRITE;
-    else if (mode[0] == 'a')
-        flags |= IPS_F_WRITE | IPS_F_APPEND;
-    else {
-        errno = EINVAL;
-        return NULL;
-    }
-
-    if (strchr(mode, '+'))
-        flags |= IPS_F_READ | IPS_F_WRITE;
+    if (mode[0] == 'r') flags |= IPS_F_READ;
+    else if (mode[0] == 'w') flags |= IPS_F_WRITE;
+    else if (mode[0] == 'a') flags |= IPS_F_WRITE | IPS_F_APPEND;
+    else { errno = EINVAL; return NULL; }
+    if (strchr(mode, '+')) flags |= IPS_F_READ | IPS_F_WRITE;
 
     create_mode = mode[0] == 'w' || mode[0] == 'a';
     truncate_mode = mode[0] == 'w';
     path_len = strlen(full_path);
-    if (path_len >= 256u) {
-        errno = ENAMETOOLONG;
-        return NULL;
-    }
+    if (path_len >= sizeof(file->path)) { errno = ENAMETOOLONG; return NULL; }
 
     exists = ips_resolve_path(full_path) >= 0;
-    if (!exists && !create_mode) {
-        errno = ENOENT;
-        return NULL;
-    }
+    if (!exists && !create_mode) { errno = ENOENT; return NULL; }
+    if (!exists && ips_create_file(full_path) != 0) { errno = EIO; return NULL; }
+    if (ips_stat_path(full_path, &type, &file_size) != 0 || type != TYPE_FILE ||
+        file_size > IPSFS_MAX_FILE_SIZE) { errno = EISDIR; return NULL; }
 
-    if (!exists && ips_create_file(full_path) != 0) {
-        errno = EIO;
-        return NULL;
-    }
+    capacity = file_size;
+    if (capacity < BLOCK_SIZE) capacity = BLOCK_SIZE;
+    if (capacity > IPSFS_MAX_FILE_SIZE) { errno = EFBIG; return NULL; }
 
     file = (ips_file_t *)malloc(sizeof(ips_file_t));
-    if (!file) {
-        errno = ENOMEM;
-        return NULL;
-    }
-
+    if (!file) { errno = ENOMEM; return NULL; }
     memset(file, 0, sizeof(*file));
-    file->data = (uint8_t *)malloc(IPS_FILE_LIMIT);
-    if (!file->data) {
-        free(file);
-        errno = ENOMEM;
-        return NULL;
-    }
+    file->data = (uint8_t *)malloc(capacity);
+    if (!file->data) { free(file); errno = ENOMEM; return NULL; }
 
     file->magic = IPS_FILE_MAGIC;
     file->flags = flags;
-    file->capacity = IPS_FILE_LIMIT;
+    file->capacity = capacity;
     file->descriptor = -1;
     memcpy(file->path, full_path, path_len + 1u);
 
-    if (ips_read_file(full_path, file->data, file->capacity, &file_size) == 0) {
-        file->size = file_size;
-    } else if (!create_mode) {
-        free(file->data);
-        free(file);
-        errno = EIO;
-        return NULL;
+    if (!truncate_mode && file_size) {
+        uint32_t loaded = 0;
+        if (ips_read_file(full_path, file->data, capacity, &loaded) != 0 || loaded != file_size) {
+            free(file->data); free(file); errno = EIO; return NULL;
+        }
+        file->size = loaded;
     }
 
     if (truncate_mode) {
         if (ips_write_file(full_path, NULL, 0) < 0) {
-            free(file->data);
-            free(file);
-            errno = EIO;
-            return NULL;
+            free(file->data); free(file); errno = EIO; return NULL;
         }
         file->size = 0;
     }
-
-    if (flags & IPS_F_APPEND)
-        file->position = file->size;
-
+    if (flags & IPS_F_APPEND) file->position = file->size;
     stream_link(file);
     return (FILE *)file;
 }
@@ -386,6 +361,25 @@ size_t fread(void *ptr, size_t size, size_t count, FILE *stream)
     return available / size;
 }
 
+static int file_reserve(ips_file_t *file, uint32_t required)
+{
+    uint32_t capacity;
+    uint8_t *resized;
+    if (!file || required > IPSFS_MAX_FILE_SIZE) return -1;
+    if (required <= file->capacity) return 0;
+    capacity = file->capacity ? file->capacity : BLOCK_SIZE;
+    while (capacity < required) {
+        uint32_t next = capacity > IPSFS_MAX_FILE_SIZE / 2u ? IPSFS_MAX_FILE_SIZE : capacity * 2u;
+        if (next <= capacity) return -1;
+        capacity = next;
+    }
+    resized = (uint8_t *)realloc(file->data, capacity);
+    if (!resized) return -1;
+    file->data = resized;
+    file->capacity = capacity;
+    return 0;
+}
+
 size_t fwrite(const void *ptr, size_t size, size_t count, FILE *stream)
 {
     ips_file_t *file = (ips_file_t *)stream;
@@ -416,12 +410,14 @@ size_t fwrite(const void *ptr, size_t size, size_t count, FILE *stream)
     if (file->flags & IPS_F_APPEND)
         file->position = file->size;
 
-    if (file->position >= file->capacity)
+    if (total > IPSFS_MAX_FILE_SIZE ||
+        file->position > IPSFS_MAX_FILE_SIZE - (uint32_t)total ||
+        file_reserve(file, file->position + (uint32_t)total) != 0) {
+        file->flags |= IPS_F_ERROR;
+        errno = ENOSPC;
         return 0;
-
-    writable = file->capacity - file->position;
-    if (total > writable)
-        total = writable;
+    }
+    writable = total;
 
     if (file->position > file->size)
         memset(file->data + file->size, 0, file->position - file->size);
@@ -458,7 +454,7 @@ int fseek(FILE *stream, long offset, int origin)
     }
 
     target = base + offset;
-    if (target < 0 || target > file->capacity) {
+    if (target < 0 || target > IPSFS_MAX_FILE_SIZE) {
         errno = EINVAL;
         return -1;
     }
@@ -629,37 +625,30 @@ int rename(const char *old_path, const char *new_path)
     char old_full[256];
     char new_full[256];
     uint8_t *buffer;
+    uint8_t type;
     uint32_t size = 0;
-
-    if (make_path(old_path, old_full, sizeof(old_full)) != 0 || make_path(new_path, new_full, sizeof(new_full)) != 0) {
+    if (make_path(old_path, old_full, sizeof(old_full)) != 0 ||
+        make_path(new_path, new_full, sizeof(new_full)) != 0) {
         errno = EINVAL;
         return -1;
     }
-
-    buffer = (uint8_t *)malloc(IPS_FILE_LIMIT);
-    if (!buffer) {
-        errno = ENOMEM;
-        return -1;
-    }
-
-    if (ips_read_file(old_full, buffer, IPS_FILE_LIMIT, &size) != 0) {
-        free(buffer);
+    if (ips_stat_path(old_full, &type, &size) != 0 || type != TYPE_FILE ||
+        size > IPSFS_MAX_FILE_SIZE) {
         errno = ENOENT;
         return -1;
     }
-
+    buffer = (uint8_t *)malloc(size ? size : 1u);
+    if (!buffer) { errno = ENOMEM; return -1; }
+    if (ips_read_file(old_full, buffer, size, &size) != 0) {
+        free(buffer); errno = EIO; return -1;
+    }
     if (ips_resolve_path(new_full) >= 0 || ips_create_file(new_full) != 0) {
-        free(buffer);
-        errno = EEXIST;
-        return -1;
+        free(buffer); errno = EEXIST; return -1;
     }
-
     if (ips_write_file(new_full, buffer, size) < 0 || ips_delete(old_full) != 0) {
-        free(buffer);
-        errno = EIO;
-        return -1;
+        (void)ips_delete(new_full);
+        free(buffer); errno = EIO; return -1;
     }
-
     free(buffer);
     return 0;
 }

@@ -14,6 +14,8 @@
 #define TASK_IDLE_INDEX 1u
 
 extern void task_yield_stub(void);
+extern void ips_fpu_save(void *state);
+extern void ips_fpu_restore(const void *state);
 
 static uint8_t idle_stack[4096] __attribute__((aligned(16)));
 
@@ -209,7 +211,8 @@ void task_init(void)
     cr0 &= ~((1u << 2) | (1u << 3));
     cr0 |= (1u << 1);
     __asm__ volatile("mov %0, %%cr0" : : "r"(cr0) : "memory");
-    __asm__ volatile("fninit; fnsave %0" : "=m"(initial_fpu_state) : : "memory");
+    __asm__ volatile("fninit" : : : "memory");
+    ips_fpu_save(initial_fpu_state);
 
     for (uint32_t i = 0; i < TASK_LIMIT; ++i) {
         uint32_t *words = (uint32_t *)&tasks[i];
@@ -390,7 +393,7 @@ uint32_t *task_schedule(uint32_t *saved_esp, uint32_t from_timer)
         ++scheduler_ticks;
 
     current_task->saved_esp = saved_esp;
-    __asm__ volatile("fnsave %0" : "=m"(current_task->fpu_state) : : "memory");
+    ips_fpu_save(current_task->fpu_state);
 
     if (current_task->state == TASK_RUNNING)
         current_task->state = TASK_RUNNABLE;
@@ -423,6 +426,6 @@ uint32_t *task_schedule(uint32_t *saved_esp, uint32_t from_timer)
 
     next->state = TASK_RUNNING;
     current_task = next;
-    __asm__ volatile("frstor %0" : : "m"(next->fpu_state) : "memory");
+    ips_fpu_restore(next->fpu_state);
     return next->saved_esp;
 }

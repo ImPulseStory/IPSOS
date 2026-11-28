@@ -3,48 +3,25 @@
 
 #include <stdint.h>
 
+/* Compatibility API: implementation and on-disk format are standard FAT32. */
 #define IPSFS_START_LBA          2048u
-#define IPSFS_TOTAL_BLOCKS       18432u
-
-#define IPSFS_MAGIC              0x49505346u
-#define MAX_INODES               128u
-#define IPSFS_NAME_MAX           28u
-#define IPSFS_LIST_BUFFER_SIZE   (((MAX_INODES - 1u) * (IPSFS_NAME_MAX + 1u)) + 1u)
 #define BLOCK_SIZE               512u
-#define DIRECT_BLOCKS            126u
-
-#define IPSFS_SUPER_BLOCKS       6u
-#define IPSFS_INODE_START        IPSFS_SUPER_BLOCKS
-#define IPSFS_DATA_START         (IPSFS_INODE_START + MAX_INODES)
-#define IPSFS_BLOCK_BITMAP_BYTES ((IPSFS_TOTAL_BLOCKS + 7u) / 8u)
-
-#define TYPE_FREE                0u
-#define TYPE_FILE                1u
-#define TYPE_DIR                 2u
-
-typedef struct {
-    uint8_t type;
-    uint32_t size;
-    uint32_t blocks[DIRECT_BLOCKS];
-} ips_inode_t;
-
-typedef struct {
-    uint32_t inode;
-    char name[IPSFS_NAME_MAX];
-} ips_dirent_t;
-
-/* Stored in six sectors. Block numbers are relative to IPSFS_START_LBA. */
-typedef struct {
-    uint32_t magic;
-    uint32_t total_inodes;
-    uint32_t total_blocks;
-    uint32_t root_inode;
-    uint8_t inode_bitmap[16];
-    uint8_t block_bitmap[IPSFS_BLOCK_BITMAP_BYTES];
-} ips_super_t;
+#define IPSFS_PATH_MAX           255u
+#define IPSFS_LIST_BUFFER_SIZE   8192u
+/* Compatibility limits used by existing apps/stdio, not on-disk FAT limits. */
+#define IPSFS_NAME_MAX           256u
+#define DIRECT_BLOCKS            110u
+#define IPSFS_MAX_FILE_SIZE      ((110u + 128u + 128u * 128u) * BLOCK_SIZE)
+#define TYPE_FREE 0u
+#define TYPE_FILE 1u
+#define TYPE_DIR  2u
 
 void ips_init(void);
+int ips_fs_ready(void);
+/* Kernel-side formatting is intentionally disabled; use fat32_sync.py. */
+int ips_format(void);
 int ips_resolve_path(const char *path);
+int ips_stat_path(const char *path, uint8_t *type, uint32_t *size);
 int ips_mkdir(const char *path);
 int ips_create_file(const char *path);
 int ips_write_file(const char *path, const void *data, uint32_t size);

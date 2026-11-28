@@ -1,44 +1,18 @@
 #include "terminal.h"
 #include "../../tcc/tcc_port.h"
+#include "../make/make.h"
 #include "../../include/exec.h"
 #include "../../include/gfx.h"
 #include "../../include/unistd.h"
+#include "../../include/task.h"
+#include "../../include/io.h"
+#include "../file_manager/file_manager.h"
+#include "../edit/edit.h"
 #include <stdint.h>
 
-extern void run(const char* file);
-
-static char cmd_buf[256];
-static int cmd_len = 0;
-static char cwd[256] = "/";
-
-int win_x = 0;
-int win_y = 0;
-int win_w = 1025;
-int win_h = 768;
-
-int term_x = 0;
-int term_y = 0;
-static Window_t *terminal_window = 0;
-
-static void term_invalidate_client(void)
-{
-    if (terminal_window)
-        desktop_invalidate_rect(terminal_window->x + 1, terminal_window->y + 22,
-                                terminal_window->w - 2, terminal_window->h - 23);
-    else
-        desktop_invalidate();
-}
-
-static void term_invalidate_cell(int x, int y)
-{
-    if (terminal_window)
-        desktop_invalidate_rect(terminal_window->x + 1 + x, terminal_window->y + 22 + y, 8, 16);
-    else
-        desktop_invalidate();
-}
-
-#define TERM_MAX_COLS 128
-#define TERM_MAX_ROWS 48
+#define TERM_MAX_COLS 160
+#define TERM_MAX_ROWS 50
+#define TERM_SESSION_COUNT 4
 #define TERM_BACKGROUND 0x00101010u
 
 typedef struct {
@@ -46,28 +20,185 @@ typedef struct {
     uint32_t color;
 } TerminalCell;
 
-static TerminalCell terminal_cells[TERM_MAX_COLS * TERM_MAX_ROWS];
+typedef struct TerminalSession {
+    int used;
+    Window_t *window;
+    TerminalCell cells[TERM_MAX_COLS * TERM_MAX_ROWS];
+    int cols;
+    int rows;
+    int cursor_x;
+    int cursor_y;
+    int width;
+    int height;
+    char cwd[256];
+    char command[256];
+    int command_length;
+} TerminalSession;
+
+static TerminalSession terminal_sessions[TERM_SESSION_COUNT];
+static TerminalSession *active_session;
+static TerminalCell *terminal_cells;
 static int terminal_cols;
 static int terminal_rows;
+static int gui_mode;
+static int terminal_initialized;
+static char cwd[256] = "/";
+
+int win_x = 0;
+int win_y = 0;
+int win_w = 1024;
+int win_h = 768;
+int term_x = 0;
+int term_y = 0;
+static Window_t *terminal_window = 0;
+
+static void term_reboot_system(void)
+{
+    struct {
+        uint16_t limit;
+        uint32_t base;
+    } __attribute__((packed)) empty_idt = { 0, 0 };
+    
+    uint32_t timeout = 1000000u;
+    
+    __asm__ volatile ("cli" ::: "memory");    
+    
+    while((inb(0x64u) & 0x02u) != 0u && timeout != 0u)
+        --timeout;
+    
+    if (timeout != 0u) {
+        outb(0x64u, 0xFEu);
+        
+        for (volatile uint32_t delay = 0; delay < 1000000u; ++delay) {}  
+    }    
+    
+    __asm__ volatile (
+        "lidt %0\n\t"
+        "int $0"
+        :
+        : "m" (empty_idt)
+        : "memory"
+    );
+    
+    for (;;) { __asm__ volatile ("cli; hlt"); }
+}
 
 static uint32_t terminal_irq_save(void);
 static void terminal_irq_restore(uint32_t flags);
+static void term_render_fullscreen(void);
+static void term_init_console(void);
+static void term_gui_enable(void);
+static void term_gui_disable(void);
+static int term_create_new_session(void);
+static void term_activate_session(TerminalSession *session);
+static void term_set_window_geometry(TerminalSession *session);
+
+static TerminalSession *term_find_session_by_window(Window_t *window)
+{
+    for (int i = 0; i < TERM_SESSION_COUNT; ++i)
+        if (terminal_sessions[i].used && terminal_sessions[i].window == window)
+            return &terminal_sessions[i];
+    return 0;
+}
+
+static void term_save_active_session(void)
+{
+    if (!active_session) return;
+    active_session->cursor_x = term_x;
+    active_session->cursor_y = term_y;
+    active_session->width = win_w;
+    active_session->height = win_h;
+    active_session->cols = terminal_cols;
+    active_session->rows = terminal_rows;
+    strcpy(active_session->cwd, cwd);
+}
+
+static void term_activate_session(TerminalSession *session)
+{
+    if (!session || !session->used) return;
+    if (active_session && active_session != session)
+        term_save_active_session();
+
+    active_session = session;
+    terminal_cells = session->cells;
+    terminal_window = session->window;
+    terminal_cols = session->cols;
+    terminal_rows = session->rows;
+    term_x = session->cursor_x;
+    term_y = session->cursor_y;
+    win_w = session->width;
+    win_h = session->height;
+    strcpy(cwd, session->cwd);
+    (void)chdir(cwd);
+    if (terminal_window) {
+        win_x = terminal_window->x + 1;
+        win_y = terminal_window->y + 22;
+    } else {
+        win_x = 0;
+        win_y = 0;
+    }
+}
+
+static void term_session_init(TerminalSession *session)
+{
+    int cols = (int)gfx_width() / 8;
+    int rows = (int)gfx_height() / 16;
+    memset(session, 0, sizeof(*session));
+    session->used = 1;
+    strcpy(session->cwd, "/");
+    if (cols > TERM_MAX_COLS) cols = TERM_MAX_COLS;
+    if (rows > TERM_MAX_ROWS) rows = TERM_MAX_ROWS;
+    if (cols < 1) cols = 1;
+    if (rows < 1) rows = 1;
+    session->cols = cols;
+    session->rows = rows;
+    session->width = cols * 8;
+    session->height = rows * 16;
+    for (int i = 0; i < TERM_MAX_COLS * TERM_MAX_ROWS; ++i) {
+        session->cells[i].character = ' ';
+        session->cells[i].color = 0x00FFFFFFu;
+    }
+}
+
+static void term_invalidate_client(void)
+{
+    if (gui_mode) {
+        if (terminal_window)
+            desktop_invalidate_rect(terminal_window->x + 1, terminal_window->y + 22,
+                                    terminal_window->w - 2, terminal_window->h - 23);
+        return;
+    }
+    term_render_fullscreen();
+}
+
+static void term_invalidate_cell(int x, int y)
+{
+    if (gui_mode) {
+        if (terminal_window)
+            desktop_invalidate_rect(terminal_window->x + 1 + x, terminal_window->y + 22 + y, 8, 16);
+        return;
+    }
+    if (terminal_cells && x >= 0 && y >= 0) {
+        int col = x / 8, row = y / 16;
+        if (col < terminal_cols && row < terminal_rows) {
+            TerminalCell *cell = &terminal_cells[row * TERM_MAX_COLS + col];
+            gfx_draw_char_bg(x, y, cell->character, cell->color, TERM_BACKGROUND);
+            gfx_present();
+        }
+    }
+}
 
 static void term_redraw_window(Window_t *window) {
-    int cols;
-    int rows;
-    int origin_x;
-    int origin_y;
+    TerminalSession *session = term_find_session_by_window(window);
+    int cols, rows, origin_x, origin_y;
     int clip_x, clip_y, clip_w, clip_h;
     int first_col, last_col, first_row, last_row;
 
-    if (!window)
-        return;
-
+    if (!window || !session) return;
     cols = (window->w - 2) / 8;
     rows = (window->h - 23) / 16;
-    if (cols > terminal_cols) cols = terminal_cols;
-    if (rows > terminal_rows) rows = terminal_rows;
+    if (cols > session->cols) cols = session->cols;
+    if (rows > session->rows) rows = session->rows;
     if (cols <= 0 || rows <= 0) return;
 
     origin_x = window->x + 1;
@@ -86,15 +217,13 @@ static void term_redraw_window(Window_t *window) {
 
     for (int row = first_row; row < last_row; ++row) {
         for (int col = first_col; col < last_col; ++col) {
-            TerminalCell *cell = &terminal_cells[row * terminal_cols + col];
+            TerminalCell *cell = &session->cells[row * TERM_MAX_COLS + col];
             uint32_t flags = terminal_irq_save();
             char character = cell->character;
             uint32_t color = cell->color;
             terminal_irq_restore(flags);
-
-            if (character && character != ' ')
-                gfx_draw_char(origin_x + col * 8, origin_y + row * 16,
-                              character, color);
+            if (character != ' ' && character != 0)
+                gfx_draw_char(origin_x + col * 8, origin_y + row * 16, character, color);
         }
     }
 }
@@ -179,7 +308,7 @@ void build_path(char* out, const char* arg) {
 static void term_scroll_up(void) {
     uint32_t flags;
 
-    if (terminal_rows <= 0 || terminal_cols <= 0) {
+    if (!terminal_cells || terminal_rows <= 0 || terminal_cols <= 0) {
         term_y = 0;
         return;
     }
@@ -187,12 +316,12 @@ static void term_scroll_up(void) {
     flags = terminal_irq_save();
     for (int row = 0; row < terminal_rows - 1; ++row) {
         for (int col = 0; col < terminal_cols; ++col)
-            terminal_cells[row * terminal_cols + col] =
-                terminal_cells[(row + 1) * terminal_cols + col];
+            terminal_cells[row * TERM_MAX_COLS + col] =
+                terminal_cells[(row + 1) * TERM_MAX_COLS + col];
     }
 
     for (int col = 0; col < terminal_cols; ++col) {
-        TerminalCell *cell = &terminal_cells[(terminal_rows - 1) * terminal_cols + col];
+        TerminalCell *cell = &terminal_cells[(terminal_rows - 1) * TERM_MAX_COLS + col];
         cell->character = ' ';
         cell->color = 0x00FFFFFFu;
     }
@@ -216,12 +345,12 @@ static void term_draw_cell(int x, int y, char c, uint32_t color) {
     int col = x / 8;
     int row = y / 16;
 
-    if (col < 0 || col >= terminal_cols || row < 0 || row >= terminal_rows)
+    if (!terminal_cells || col < 0 || col >= terminal_cols || row < 0 || row >= terminal_rows)
         return;
 
     uint32_t flags = terminal_irq_save();
-    terminal_cells[row * terminal_cols + col].color = color;
-    terminal_cells[row * terminal_cols + col].character = c;
+    terminal_cells[row * TERM_MAX_COLS + col].color = color;
+    terminal_cells[row * TERM_MAX_COLS + col].character = c;
     terminal_irq_restore(flags);
 }
 
@@ -229,19 +358,21 @@ static void term_clear_cell(int x, int y) {
     int col = x / 8;
     int row = y / 16;
 
-    if (col < 0 || col >= terminal_cols || row < 0 || row >= terminal_rows)
+    if (!terminal_cells || col < 0 || col >= terminal_cols || row < 0 || row >= terminal_rows)
         return;
 
     uint32_t flags = terminal_irq_save();
-    terminal_cells[row * terminal_cols + col].character = ' ';
-    terminal_cells[row * terminal_cols + col].color = 0x00FFFFFFu;
+    terminal_cells[row * TERM_MAX_COLS + col].character = ' ';
+    terminal_cells[row * TERM_MAX_COLS + col].color = 0x00FFFFFFu;
     terminal_irq_restore(flags);
 }
 
 void term_clear(void) {
-    uint32_t flags = terminal_irq_save();
+    uint32_t flags;
+    if (!terminal_cells) return;
+    flags = terminal_irq_save();
 
-    for (int i = 0; i < terminal_cols * terminal_rows; ++i) {
+    for (int i = 0; i < TERM_MAX_COLS * TERM_MAX_ROWS; ++i) {
         terminal_cells[i].character = ' ';
         terminal_cells[i].color = 0x00FFFFFFu;
     }
@@ -250,6 +381,159 @@ void term_clear(void) {
     term_y = 0;
     terminal_irq_restore(flags);
     term_invalidate_client();
+}
+
+static void term_render_fullscreen(void)
+{
+    if (!terminal_cells || gui_mode) return;
+    gfx_clear(TERM_BACKGROUND);
+    for (int row = 0; row < terminal_rows; ++row) {
+        for (int col = 0; col < terminal_cols; ++col) {
+            TerminalCell *cell = &terminal_cells[row * TERM_MAX_COLS + col];
+            if (cell->character != ' ' && cell->character != 0)
+                gfx_draw_char( col * 8, row * 16, cell->character, cell->color);
+        }
+    }
+    gfx_present();
+}
+
+static void term_init_console(void)
+{
+    if (terminal_initialized) return;
+    term_session_init(&terminal_sessions[0]);
+    /* Keep a real pointer to the first session.  Assigning integer zero here
+       made term_activate_session() return immediately and left all terminal
+       buffers unbound, which resulted in a blank screen at boot. */
+    active_session = &terminal_sessions[0];
+    terminal_initialized = 1;
+    gui_mode = 0;
+    term_activate_session(active_session);
+    term_x = term_y = 0;
+    term_render_fullscreen();
+}
+
+static void term_set_window_geometry(TerminalSession *session)
+{
+    int cols, rows;
+    if (!session || !session->window) return;
+    cols = (session->window->w - 2) / 8;
+    rows = (session->window->h - 23) / 16;
+    if (cols > TERM_MAX_COLS) cols = TERM_MAX_COLS;
+    if (rows > TERM_MAX_ROWS) rows = TERM_MAX_ROWS;
+    if (cols < 1) cols = 1;
+    if (rows < 1) rows = 1;
+    session->cols = cols;
+    session->rows = rows;
+    session->width = cols * 8;
+    session->height = rows * 16;
+    if (session->cursor_x >= session->width)
+        session->cursor_x = session->width - 8;
+    if (session->cursor_y >= session->height)
+        session->cursor_y = session->height - 16;
+}
+
+static void term_make_window(TerminalSession *session)
+{
+    int sw = (int)gfx_width(), sh = (int)gfx_height();
+    int ww = sw > 1000 ? 900 : sw - 40;
+    int wh = sh > 700 ? 620 : sh - 60;
+    if (!session || session->window) return;
+    if (ww < 320) ww = sw;
+    if (wh < 240) wh = sh;
+    session->window = wm_create((sw - ww) / 2, (sh - wh) / 2,
+                                ww, wh, "TERMINAL", 1);
+    if (!session->window) return;
+    term_set_window_geometry(session);
+    wm_set_renderer(session->window, term_redraw_window);
+    if (session == active_session) term_activate_session(session);
+}
+
+static void term_gui_enable(void)
+{
+    term_init_console();
+    if (!gui_mode) {
+        gui_mode = 1;
+        desktop_run();
+    }
+    for (int i = 0; i < TERM_SESSION_COUNT; ++i) {
+        TerminalSession *session = &terminal_sessions[i];
+        if (session->used && session->window && session->window->closed) {
+            wm_destroy(session->window);
+            session->window = 0;
+            if (session != active_session)
+                session->used = 0;
+        }
+        if (session->used && session->window) {
+            term_set_window_geometry(session);
+            wm_show(session->window);
+        }
+    }
+    if (active_session && !active_session->window)
+        term_make_window(active_session);
+    if (active_session)
+        term_activate_session(active_session);
+    terminal_window = active_session ? active_session->window : 0;
+    if (terminal_window) wm_focus(terminal_window);
+    term_clear();
+    desktop_invalidate();
+}
+
+static void term_gui_disable(void)
+{
+    term_init_console();
+    if (!gui_mode) {
+        term_render_fullscreen();
+        return;
+    }
+    for (int i = 0; i < TERM_SESSION_COUNT; ++i) {
+        if (terminal_sessions[i].used && terminal_sessions[i].window)
+            wm_hide(terminal_sessions[i].window);
+    }
+    gui_mode = 0;
+    desktop_suspend();
+    term_activate_session(active_session);
+    terminal_cols = (int)gfx_width() / 8;
+    terminal_rows = (int)gfx_height() / 16;
+    if (terminal_cols > TERM_MAX_COLS) terminal_cols = TERM_MAX_COLS;
+    if (terminal_rows > TERM_MAX_ROWS) terminal_rows = TERM_MAX_ROWS;
+    win_w = terminal_cols * 8;
+    win_h = terminal_rows * 16;
+    if (term_x >= win_w) term_x = win_w - 8;
+    if (term_y >= win_h) term_y = win_h - 16;
+    terminal_window = 0;
+    term_save_active_session();
+    term_render_fullscreen();
+}
+
+static int term_create_new_session(void)
+{
+    TerminalSession *session = 0;
+    term_init_console();
+    if (!gui_mode) term_gui_enable();
+    for (int i = 0; i < TERM_SESSION_COUNT; ++i) {
+        if (!terminal_sessions[i].used ||
+            (terminal_sessions[i].window && terminal_sessions[i].window->closed)) {
+            session = &terminal_sessions[i];
+            break;
+        }
+    }
+    if (!session) {
+        term_print("terminal: session limit reached\n");
+        return -1;
+    }
+    if (session->used && session->window && session->window->closed)
+        wm_destroy(session->window);
+    term_session_init(session);
+    term_save_active_session();
+    term_make_window(session);
+    if (!session->window) {
+        session->used = 0;
+        term_print("terminal: cannot create window\n");
+        return -1;
+    }
+    term_activate_session(session);
+    term_print("IPSOS terminal: new session\n");
+    return 0;
 }
 
 void term_print_char(char c) {
@@ -375,6 +659,29 @@ void term_execute(const char *cmd) {
 
     term_parse_command((char*)cmd, &command, &args);
 
+    if (strcmp(command, "gui") == 0) {
+        term_gui_enable();
+        return;
+    }
+    if (strcmp(command, "reboot") == 0) {
+        term_print("Rebooting IPSOS...\n");
+        term_reboot_system();
+        return;
+    }
+    if (strcmp(command, "guioff") == 0) {
+        term_gui_disable();
+        return;
+    }
+    if (strcmp(command, "terminal") == 0) {
+        term_create_new_session();
+        return;
+    }
+    if (strcmp(command, "files") == 0 || strcmp(command, "fm") == 0) {
+        if (!gui_mode) term_gui_enable();
+        file_manager_open();
+        return;
+    }
+
     if (strcmp(command, "help") == 0) {
        term_print("Commands aviable: \n");
        term_print("help - shows all comands\n");
@@ -390,6 +697,17 @@ void term_execute(const char *cmd) {
        term_print("echo - echo, just echo\n");
        term_print("tcc <source.c> [-o output] - compile C\n");
        term_print("./program - run executable\n");
+       term_print("gui - enter graphical desktop\n");
+       term_print("guioff - return to fullscreen terminal\n");
+       term_print("terminal - open a new terminal session window\n");
+       term_print("files / fm - open the file manager\n");
+       term_print("make [clean|all|install] - build and install IPSOS kernel\n");
+       term_print("reboot - restart IPSOS \n");
+    }
+    if (strcmp(command, "make") == 0) {
+        if (ips_make_command(args) != 0)
+            term_print("make: failed\n");
+        return;
     }
     if (strcmp(command, "ipscc") == 0) {
         cmd_ipscc(args);
@@ -570,6 +888,8 @@ void term_execute(const char *cmd) {
         
         char target_path[256];
         build_path(target_path, args);
+        if (!gui_mode)
+            term_gui_enable();
         run(target_path);
     }
     if (strcmp(command, "touch") == 0) {
@@ -626,79 +946,85 @@ void term_print_int(int n) {
 }
 
 void set_up() {
-    if (terminal_window)
-        return;
-
-    terminal_window = wm_create(100, 100, 900, 600, "TERMINAL", 1);
-    if (!terminal_window)
-        return;
-
-    win_x = terminal_window->x + 1;
-    win_y = terminal_window->y + 22;
-    win_w = ((terminal_window->w - 2) / 8) * 8;
-    win_h = ((terminal_window->h - 23) / 16) * 16;
-    terminal_cols = win_w / 8;
-    terminal_rows = win_h / 16;
-    if (terminal_cols > TERM_MAX_COLS)
-        terminal_cols = TERM_MAX_COLS;
-    if (terminal_rows > TERM_MAX_ROWS)
-        terminal_rows = TERM_MAX_ROWS;
-    wm_set_renderer(terminal_window, term_redraw_window);
-    term_clear();
+    term_init_console();
+    term_gui_enable();
+    if (active_session && !active_session->window)
+        term_make_window(active_session);
+    terminal_window = active_session ? active_session->window : 0;
+    if (active_session) term_activate_session(active_session);
 }
 
-void term_run() {
-    char cmd_buf[256];
-
-    if (!terminal_window)
-        set_up();
-    if (!terminal_window)
-        return;
-    int cmd_len = 0;
-
+static void term_print_prompt(void)
+{
     char greeting[64];
     greeting[0] = '\0';
     strcpy(greeting, "IPSOS@");
     strcat(greeting, cwd);
     strcat(greeting, " $ ");
     term_print(greeting);
-    
-    while(1) {
-        int mouse_movedd = mouse_moved();
-        int key = readKey(); 
-        if (key != 0) {
-            if (key == '\n') {
-                cmd_buf[cmd_len] = '\0'; 
-                term_print("\n");        
-                
-                term_execute(cmd_buf);
-                
-                cmd_len = 0;             
-                char greeting[64];
-                strcpy(greeting, "IPSOS@");
-                strcat(greeting, cwd);
-                strcat(greeting, " $ ");
-                term_print(greeting);
-            } 
-            else if (key == '\b') {
-                if (cmd_len > 0) {
-                    cmd_len--;
-                    term_print_char('\b'); 
-                }
+}
+
+static void term_handle_session_key(TerminalSession *session, int key)
+{
+    if (!session || !session->used) return;
+    if (session != active_session)
+        term_activate_session(session);
+
+    if (key == KEY_ENTER || key == '\n') {
+        session->command[session->command_length] = '\0';
+        term_print("\n");
+        session->command_length = 0;
+        term_execute(session->command);
+        term_print_prompt();
+    } else if (key == KEY_BACKSPACE || key == '\b') {
+        if (session->command_length > 0) {
+            --session->command_length;
+            term_print_char('\b');
+        }
+    } else if (key >= 32 && key <= 126) {
+        if (session->command_length < 255) {
+            session->command[session->command_length++] = (char)key;
+            term_print_char((char)key);
+        }
+    }
+}
+
+void term_run(void)
+{
+    term_init_console();
+    term_render_fullscreen();
+    term_print("IPSOS x86 / QEMU console\nType 'help' for commands.\n");
+    term_print_prompt();
+
+    for (;;) {
+        int key = get_key();
+
+        if (gui_mode) {
+            Window_t *focused = wm_get_focused_window();
+            TerminalSession *focused_session = term_find_session_by_window(focused);
+
+            if (focused_session && focused_session != active_session)
+                term_activate_session(focused_session);
+
+            /* All GUI keyboard input is routed through the currently focused
+               window. Editors and applications never consume the PS/2 queue
+               themselves, so switching focus cannot strand input in an app. */
+            if (key && focused && focused->key_handler)
+                focused->key_handler(focused, key);
+            else if (key && focused_session)
+                term_handle_session_key(focused_session, key);
+            else if (!focused) {
+                /* If every GUI window was closed, return to the console. */
+                term_gui_disable();
             }
-            else if (key >= 32 && key <= 126) {
-                if (cmd_len < 255) {
-                    cmd_buf[cmd_len] = (char)key;
-                    cmd_len++;
-                    term_print_char((char)key); 
-                }
-            }
+        } else if (key) {
+            term_handle_session_key(active_session, key);
         }
 
-        if (mouse_movedd) {
-            //update_cursor();
-            mouse_movedd = 0;
-        }
+        editor_poll();
+        file_manager_poll();
+        if (!key)
+            task_yield();
     }
 }
 

@@ -16,8 +16,14 @@ static void debug_hex32(uint32_t value)
         outb(0xE9u, (uint8_t)hex[(value >> shift) & 0xFu]);
 }
 
+static void boot_debug_mark(uint8_t mark)
+{
+    outb(0xE9u, mark);
+}
+
 void kernel_main() {
     __asm__ volatile ("cli");
+    boot_debug_mark('M');
     idt_init();
     pic_remap();
     pic_unmask(1);
@@ -29,9 +35,13 @@ void kernel_main() {
     pit_init(PIT_FREQUENCY);
     pic_unmask(0);
     ips_init();
-    ips_seed_examples();
+    boot_debug_mark(ips_fs_ready() ? 'F' : 'f');
+    if (ips_fs_ready())
+        ips_seed_examples();
 
-    if (gfx_init() != 0) {
+    int gfx_result = gfx_init();
+    boot_debug_mark('G');
+    if (gfx_result != 0) {
         const char *message = "IPSOS: VirtIO-GPU initialization failed\n";
         while (*message)
             outb(0xE9u, (uint8_t)*message++);
@@ -78,12 +88,9 @@ void kernel_main() {
         debug_hex32(virtio_gpu_last_response_length());
         outb(0xE9u, '\n');
     }
-    gfx_clear(0x000000FFu);
-    gfx_present();
-    set_up();
-    desktop_run();
-
+    /* Default boot target is the fullscreen terminal.  The GUI is opt-in
+       through the shell command `gui`. */
     __asm__ volatile ("sti");
-
+    boot_debug_mark('T');
     term_run();
 }

@@ -23,7 +23,10 @@ start:
     mov byte [load_sector], 2
     mov byte [load_head], 0
     mov byte [load_cylinder], 0
-    mov word [load_remaining], 1024
+    mov word [load_remaining], 1144
+    mov dx, 0x00E9
+    mov al, 'B'
+    out dx, al
 
 .load_kernel:
     mov ah, 0x02
@@ -57,21 +60,31 @@ start:
     dec word [load_remaining]
     jnz .load_kernel
 
+    mov dx, 0x00E9
+    mov al, 'K'
+    out dx, al
+
 load_PM:
     cli
     lgdt [gdt_descriptor]
     mov eax, cr0
     or al, 1
     mov cr0, eax
+    mov dx, 0x00E9
+    mov al, 'P'
+    out dx, al
     jmp CODE_OFFSET:PModeMain
 
 disk_read_error:
+    mov dx, 0x00E9
+    mov al, 'D'
+    out dx, al
     hlt
 
 load_sector db 2
 load_head db 0
 load_cylinder db 0
-load_remaining dw 1024
+load_remaining dw 1144
 
 gdt_start:
     dd 0x0
@@ -107,7 +120,7 @@ PModeMain:
     mov fs, ax
     mov ss, ax
     mov gs, ax
-    mov esp, 0x01000000
+    mov esp, 0x00F00000
     and esp, 0xFFFFFFF0
 
     in al, 0x92

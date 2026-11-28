@@ -2,7 +2,11 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#ifdef IPSOS_SELFHOST
+uint8_t kernel_end;
+#else
 extern uint8_t kernel_end;
+#endif
 
 typedef struct heap_block {
     size_t size;
@@ -13,13 +17,19 @@ typedef struct heap_block {
 
 #define HEAP_MAGIC 0x49505348u
 #define HEAP_ALIGNMENT 8u
-#define HEAP_LIMIT 0x00B00000u
+#define HEAP_LIMIT 0x03E00000u
 #define HEAP_RESERVED_START 0x000A0000u
 #define HEAP_RESERVED_END   0x00100000u
 
 static heap_block_t *heap_first;
 static heap_block_t *heap_last;
+#ifdef IPSOS_SELFHOST
+/* The self-hosted linker's flat-image loader places .bss at 1 MiB.
+   Reserve the first 16 MiB for the kernel image, static buffers and stacks. */
+static uintptr_t heap_next = 0x01000000u;
+#else
 static uintptr_t heap_next = (uintptr_t)&kernel_end;
+#endif
 
 static uint32_t heap_irq_save(void)
 {

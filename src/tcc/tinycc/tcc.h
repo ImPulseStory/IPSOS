@@ -807,6 +807,8 @@ struct TCCState {
 
     unsigned char has_text_addr;
     addr_t text_addr; /* address of text section */
+    unsigned char has_bss_addr;
+    addr_t bss_addr;  /* optional address of the .bss section */
     unsigned section_align; /* section alignment */
 #ifdef TCC_TARGET_I386
     int seg_size; /* 32. Can be 16 with i386 assembler (.code16) */
