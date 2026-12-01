@@ -6,6 +6,7 @@
 #include "../include/desktop.h"
 #include "../include/virtio_gpu.h"
 #include "../include/virgl.h"
+#include "../include/net.h"
 
 extern void ips_seed_examples(void);
 
@@ -38,6 +39,16 @@ void kernel_main() {
     boot_debug_mark(ips_fs_ready() ? 'F' : 'f');
     if (ips_fs_ready())
         ips_seed_examples();
+
+    /* Networking is optional: the OS continues booting without an RTL8139. */
+    if (net_init() == 0) {
+        if (net_start_service() == 0)
+            boot_debug_mark('n');
+        else
+            boot_debug_mark('N');
+    } else {
+        boot_debug_mark('-');
+    }
 
     int gfx_result = gfx_init();
     boot_debug_mark('G');

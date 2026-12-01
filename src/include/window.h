@@ -11,6 +11,8 @@ typedef struct window_config {
     int visible;
 } window_config_t;
 
+/* Called with current client dimensions after every redraw/resize. Apps should
+   derive their layout from these dimensions rather than fixed startup sizes. */
 typedef void (*window_render_fn)(window_t window, int client_width, int client_height);
 /* Called after the 2D desktop has been presented. Coordinates are screen-space
    client bounds; viewport Y must be converted to OpenGL bottom-left origin. */
@@ -21,6 +23,10 @@ window_t window_create(const window_config_t *config);
 void window_destroy(window_t window);
 void window_show(window_t window);
 void window_hide(window_t window);
+void window_minimize(window_t window);
+void window_toggle_maximize(window_t window);
+int window_is_minimized(window_t window);
+int window_is_maximized(window_t window);
 int window_is_open(window_t window);
 void window_set_title(window_t window, const char *title);
 void window_set_position(window_t window, int x, int y);

@@ -77,22 +77,22 @@ check-image:
 # `make run` only boots the current image. Guest source edits are imported
 # after QEMU exits unless SYNC_AFTER_RUN=0 is explicitly requested.
 run: check-image
-	@$(QEMU) -m $(QEMU_MEMORY) -vga none -device $(QEMU_GPU) -display $(QEMU_DISPLAY) -drive file=$(IMAGE),format=raw,if=ide,index=0 -debugcon stdio -no-shutdown; qrc=$$?; \
+	@$(QEMU) -m $(QEMU_MEMORY) -vga none -device $(QEMU_GPU) -display $(QEMU_DISPLAY) -drive file=$(IMAGE),format=raw,if=ide,index=0 -netdev user,id=ipsosnet -device rtl8139,netdev=ipsosnet -debugcon stdio -no-shutdown; qrc=$$?; \
 	if [ "$(SYNC_AFTER_RUN)" = "1" ]; then $(PYTHON) tools/fat32_sync.py from --image $(IMAGE) --project .; src=$$?; else src=0; fi; \
 	test $$qrc -eq 0 || exit $$qrc; exit $$src
 
 run-virgl: check-image
-	@$(QEMU) -m $(QEMU_MEMORY) -vga none -device $(QEMU_VIRGL_GPU) -display $(QEMU_VIRGL_DISPLAY) -drive file=$(IMAGE),format=raw,if=ide,index=0 -debugcon stdio -no-shutdown; qrc=$$?; \
+	@$(QEMU) -m $(QEMU_MEMORY) -vga none -device $(QEMU_VIRGL_GPU) -display $(QEMU_VIRGL_DISPLAY) -drive file=$(IMAGE),format=raw,if=ide,index=0 -netdev user,id=ipsosnet -device rtl8139,netdev=ipsosnet -debugcon stdio -no-shutdown; qrc=$$?; \
 	if [ "$(SYNC_AFTER_RUN)" = "1" ]; then $(PYTHON) tools/fat32_sync.py from --image $(IMAGE) --project .; src=$$?; else src=0; fi; \
 	test $$qrc -eq 0 || exit $$qrc; exit $$src
 
 rungdb: check-image
-	@$(QEMU) -m $(QEMU_MEMORY) -vga none -device $(QEMU_GPU) -display $(QEMU_DISPLAY) -drive file=$(IMAGE),format=raw,if=ide,index=0 -debugcon stdio -no-shutdown -s -S; qrc=$$?; \
+	@$(QEMU) -m $(QEMU_MEMORY) -vga none -device $(QEMU_GPU) -display $(QEMU_DISPLAY) -drive file=$(IMAGE),format=raw,if=ide,index=0 -netdev user,id=ipsosnet -device rtl8139,netdev=ipsosnet -debugcon stdio -no-shutdown -s -S; qrc=$$?; \
 	if [ "$(SYNC_AFTER_RUN)" = "1" ]; then $(PYTHON) tools/fat32_sync.py from --image $(IMAGE) --project .; src=$$?; else src=0; fi; \
 	test $$qrc -eq 0 || exit $$qrc; exit $$src
 
 rungdb-virgl: check-image
-	@$(QEMU) -m $(QEMU_MEMORY) -vga none -device $(QEMU_VIRGL_GPU) -display $(QEMU_VIRGL_DISPLAY) -drive file=$(IMAGE),format=raw,if=ide,index=0 -debugcon stdio -no-shutdown -s -S; qrc=$$?; \
+	@$(QEMU) -m $(QEMU_MEMORY) -vga none -device $(QEMU_VIRGL_GPU) -display $(QEMU_VIRGL_DISPLAY) -drive file=$(IMAGE),format=raw,if=ide,index=0 -netdev user,id=ipsosnet -device rtl8139,netdev=ipsosnet -debugcon stdio -no-shutdown -s -S; qrc=$$?; \
 	if [ "$(SYNC_AFTER_RUN)" = "1" ]; then $(PYTHON) tools/fat32_sync.py from --image $(IMAGE) --project .; src=$$?; else src=0; fi; \
 	test $$qrc -eq 0 || exit $$qrc; exit $$src
 

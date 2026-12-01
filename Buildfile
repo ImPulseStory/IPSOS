@@ -12,7 +12,10 @@ CC src/libs/libc.c
 CC src/libs/stdio.c
 CC src/apps/edit/edit.c
 CC src/apps/file_manager/file_manager.c
+CC src/apps/browser/browser.c
 CC src/drivers/pci.c
+CC src/drivers/rtl8139.c
+CC src/net/net.c
 CC src/drivers/virtio_gpu.c
 CC src/drivers/virgl.c
 CC src/drivers/gl.c
@@ -76,6 +79,9 @@ H src/include/ipsos.h
 H src/include/kern_term.h
 H src/include/kernel.h
 H src/include/keyboard.h
+H src/include/net.h
+H src/include/rtl8139.h
+H src/apps/browser/browser.h
 H src/include/libc.h
 H src/include/limits.h
 H src/include/math.h

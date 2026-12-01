@@ -1,5 +1,4 @@
 #include <stdint.h>
-#include "../include/font.h"
 
 const uint8_t font8x16[256][16] = {
 	/* 0 0x00 '^@' */

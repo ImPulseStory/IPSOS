@@ -158,6 +158,40 @@ void window_hide(window_t window)
     window_irq_restore(flags);
 }
 
+void window_minimize(window_t window)
+{
+    uint32_t flags = window_irq_save();
+    window_api_slot_t *slot = window_slot(window);
+    if (slot) wm_minimize(slot->wm_window);
+    window_irq_restore(flags);
+}
+
+void window_toggle_maximize(window_t window)
+{
+    uint32_t flags = window_irq_save();
+    window_api_slot_t *slot = window_slot(window);
+    if (slot) wm_toggle_maximize(slot->wm_window);
+    window_irq_restore(flags);
+}
+
+int window_is_minimized(window_t window)
+{
+    uint32_t flags = window_irq_save();
+    window_api_slot_t *slot = window_slot(window);
+    int result = slot && slot->wm_window->minimized;
+    window_irq_restore(flags);
+    return result;
+}
+
+int window_is_maximized(window_t window)
+{
+    uint32_t flags = window_irq_save();
+    window_api_slot_t *slot = window_slot(window);
+    int result = slot && slot->wm_window->maximized;
+    window_irq_restore(flags);
+    return result;
+}
+
 int window_is_open(window_t window)
 {
     uint32_t flags = window_irq_save();

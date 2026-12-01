@@ -2,7 +2,8 @@
 #include "../../include/gfx.h"
 #include <stdint.h>
 
-#define CURSOR_SIZE 10
+#define CURSOR_WIDTH 12
+#define CURSOR_HEIGHT 16
 
 static volatile int desktop_dirty = 1;
 static int cursor_x = -1;
@@ -10,7 +11,7 @@ static int cursor_y = -1;
 static int desktop_started = 0;
 static volatile int desktop_enabled = 0;
 static int cursor_saved = 0;
-static uint32_t cursor_underlay[CURSOR_SIZE * CURSOR_SIZE];
+static uint32_t cursor_underlay[CURSOR_WIDTH * CURSOR_HEIGHT];
 
 static uint32_t irq_save(void) {
     uint32_t flags;
@@ -27,12 +28,12 @@ static void cursor_restore(void) {
     if (!cursor_saved)
         return;
 
-    for (int y = 0; y < CURSOR_SIZE; ++y) {
-        for (int x = 0; x < CURSOR_SIZE; ++x) {
+    for (int y = 0; y < CURSOR_HEIGHT; ++y) {
+        for (int x = 0; x < CURSOR_WIDTH; ++x) {
             int sx = cursor_x + x;
             int sy = cursor_y + y;
             if (sx >= 0 && sx < (int)gfx_width() && sy >= 0 && sy < (int)gfx_height())
-                gfx_draw_pixel(sx, sy, cursor_underlay[y * CURSOR_SIZE + x]);
+                gfx_draw_pixel(sx, sy, cursor_underlay[y * CURSOR_WIDTH + x]);
         }
     }
 
@@ -40,20 +41,41 @@ static void cursor_restore(void) {
 }
 
 static void cursor_draw_saved(int x, int y) {
-    for (int cy = 0; cy < CURSOR_SIZE; ++cy) {
-        for (int cx = 0; cx < CURSOR_SIZE; ++cx) {
+    static const char *shape[CURSOR_HEIGHT] = {
+        "#...........",
+        "##..........",
+        "#X#.........",
+        "#XX#........",
+        "#XXX#.......",
+        "#XXXX#......",
+        "#XXXXX#.....",
+        "#XXXXXX#....",
+        "#XXXXXXX#...",
+        "#XXXXXXXX#..",
+        "#XXXXX###...",
+        "#XX#XX#.....",
+        "#X##X#......",
+        "##..##......",
+        "#....#......",
+        "......#....."
+    };
+
+    for (int cy = 0; cy < CURSOR_HEIGHT; ++cy) {
+        for (int cx = 0; cx < CURSOR_WIDTH; ++cx) {
             int sx = x + cx;
             int sy = y + cy;
-            int index = cy * CURSOR_SIZE + cx;
-
-            if (sx < 0 || sx >= (int)gfx_width() || sy < 0 || sy >= (int)gfx_height())
+            int index = cy * CURSOR_WIDTH + cx;
+            if (sx < 0 || sx >= (int)gfx_width() ||
+                sy < 0 || sy >= (int)gfx_height())
                 continue;
 
             cursor_underlay[index] = gfx_get_pixel(sx, sy);
-            gfx_draw_pixel(sx, sy, 0x0000FF00);
+            if (shape[cy][cx] == '#')
+                gfx_draw_pixel(sx, sy, 0x00060D17u);
+            else if (shape[cy][cx] == 'X')
+                gfx_draw_pixel(sx, sy, 0x00F2F6FCu);
         }
     }
-
     cursor_saved = 1;
 }
 
@@ -114,6 +136,7 @@ void desktop_update(void *arg) {
         x = get_mouse_x();
         y = get_mouse_y();
         wm_handle_mouse(x, y, get_mouse_buttons());
+        wm_poll();
         dirty = take_desktop_dirty();
 
         if (gfx_cursor_hardware_ready()) {
@@ -152,7 +175,7 @@ void desktop_update(void *arg) {
 }
 
 void desktop_init(void) {
-    gfx_clear(0x000000FF);
+    gfx_clear(0x00091425u);
     desktop_invalidate();
 }
 
@@ -163,5 +186,5 @@ void draw_cursor(void *arg) {
     (void)arg;
     x = get_mouse_x();
     y = get_mouse_y();
-    gfx_draw_rect(x, y, CURSOR_SIZE, CURSOR_SIZE, 0x0000FF00);
+    gfx_draw_rect(x, y, CURSOR_WIDTH, CURSOR_HEIGHT, 0x00F2F6FCu);
 }

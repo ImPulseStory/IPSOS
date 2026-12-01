@@ -7,6 +7,9 @@
 #include "../../include/task.h"
 #include "../../include/io.h"
 #include "../file_manager/file_manager.h"
+#include "../browser/browser.h"
+#include "../../include/net.h"
+#include "../../include/rtl8139.h"
 #include "../edit/edit.h"
 #include <stdint.h>
 
@@ -195,10 +198,9 @@ static void term_redraw_window(Window_t *window) {
     int first_col, last_col, first_row, last_row;
 
     if (!window || !session) return;
-    cols = (window->w - 2) / 8;
-    rows = (window->h - 23) / 16;
-    if (cols > session->cols) cols = session->cols;
-    if (rows > session->rows) rows = session->rows;
+    term_set_window_geometry(session);
+    cols = session->cols;
+    rows = session->rows;
     if (cols <= 0 || rows <= 0) return;
 
     origin_x = window->x + 1;
@@ -246,7 +248,7 @@ int run_binary(const char *path) {
 
     if (!path) return -1;
 
-    if (read_file(path, binary_buffer, sizeof(binary_buffer), &binary_size) != 0) {
+    if (read_file(path, (char *)binary_buffer, sizeof(binary_buffer), &binary_size) != 0) {
         term_print("RUN: cannot read file\n");
         return -1;
     }
@@ -257,6 +259,11 @@ int run_binary(const char *path) {
 
     uint32_t code_size = *(uint32_t*)(binary_buffer + 0);
     uint32_t data_size = *(uint32_t*)(binary_buffer + 4);
+    if (code_size < 6u || code_size > binary_size - 8u ||
+        data_size > binary_size - 8u - code_size) {
+        term_print("RUN: invalid binary layout\n");
+        return -1;
+    }
 
     uint8_t* code = binary_buffer + 8;
     uint8_t* data = binary_buffer + 8 + code_size;
@@ -416,12 +423,16 @@ static void term_set_window_geometry(TerminalSession *session)
 {
     int cols, rows;
     if (!session || !session->window) return;
+
     cols = (session->window->w - 2) / 8;
     rows = (session->window->h - 23) / 16;
     if (cols > TERM_MAX_COLS) cols = TERM_MAX_COLS;
     if (rows > TERM_MAX_ROWS) rows = TERM_MAX_ROWS;
     if (cols < 1) cols = 1;
     if (rows < 1) rows = 1;
+
+    /* Cell rows use TERM_MAX_COLS as a fixed stride. Changing the visible
+       geometry therefore changes the viewport without moving stored cells. */
     session->cols = cols;
     session->rows = rows;
     session->width = cols * 8;
@@ -430,6 +441,36 @@ static void term_set_window_geometry(TerminalSession *session)
         session->cursor_x = session->width - 8;
     if (session->cursor_y >= session->height)
         session->cursor_y = session->height - 16;
+
+    if (session == active_session) {
+        /*
+         * Geometry is recalculated during window redraws.  Do not restore the
+         * cursor from session->cursor_x/y here: those fields are a saved copy
+         * used when switching sessions, while term_x/term_y are the live
+         * cursor.  Restoring the saved copy on every redraw made every typed
+         * character overwrite the first cell in GUI mode.
+         */
+        terminal_cols = session->cols;
+        terminal_rows = session->rows;
+        win_w = session->width;
+        win_h = session->height;
+
+        if (term_x < 0) term_x = 0;
+        if (term_y < 0) term_y = 0;
+        if (term_x >= win_w) term_x = win_w - 8;
+        if (term_y >= win_h) term_y = win_h - 16;
+
+        /* Keep the saved snapshot in step with the live cursor. */
+        session->cursor_x = term_x;
+        session->cursor_y = term_y;
+    } else {
+        if (session->cursor_x < 0) session->cursor_x = 0;
+        if (session->cursor_y < 0) session->cursor_y = 0;
+        if (session->cursor_x >= session->width)
+            session->cursor_x = session->width - 8;
+        if (session->cursor_y >= session->height)
+            session->cursor_y = session->height - 16;
+    }
 }
 
 static void term_make_window(TerminalSession *session)
@@ -470,8 +511,10 @@ static void term_gui_enable(void)
     }
     if (active_session && !active_session->window)
         term_make_window(active_session);
-    if (active_session)
+    if (active_session) {
+        term_save_active_session();
         term_activate_session(active_session);
+    }
     terminal_window = active_session ? active_session->window : 0;
     if (terminal_window) wm_focus(terminal_window);
     term_clear();
@@ -652,6 +695,24 @@ void shell_cd(const char* arg) {
         term_print("cd: directory not found\n");
 }
 
+static int term_is_builtin_command(const char *name)
+{
+    static const char *builtins[] = {
+        "gui", "guioff", "terminal", "files", "fm",
+        "help", "make", "ipscc", "tcc", "irun",
+        "pwd", "echo", "about", "clear", "cls", "run",
+        "ls", "cat", "cd", "write", "rm", "edit",
+        "touch", "mkdir", "reboot"
+    };
+
+    for (unsigned int i = 0; i < sizeof(builtins) / sizeof(builtins[0]); ++i) {
+        if (strcmp(name, builtins[i]) == 0)
+            return 1;
+    }
+
+    return 0;
+}
+
 void term_execute(const char *cmd) {
     uint8_t buf[512];
     char* command;
@@ -681,6 +742,83 @@ void term_execute(const char *cmd) {
         file_manager_open();
         return;
     }
+    if (strcmp(command, "browser") == 0 || strcmp(command, "web") == 0) {
+        if (!gui_mode) term_gui_enable();
+        browser_open();
+        return;
+    }
+    if (strcmp(command, "net") == 0) {
+        uint8_t ip[4];
+        uint8_t mac[6];
+        rtl8139_stats_t stats;
+        rtl8139_get_stats(&stats);
+        if (!rtl8139_is_ready()) {
+            term_print("Network: RTL8139 is unavailable; init error=");
+            term_print_int(rtl8139_last_error());
+            term_print("\nCheck that QEMU has -device rtl8139,netdev=ipsosnet.\n");
+            return;
+        }
+        if (!net_is_service_running()) {
+            term_print("Network: RTL8139 is active, but the network service task is not running\n");
+            term_print("TX packets/errors/timeouts: ");
+            term_print_int((int)stats.tx_packets); term_print("/");
+            term_print_int((int)stats.tx_errors); term_print("/");
+            term_print_int((int)stats.tx_timeouts); term_print("\nRX packets/errors/dropped: ");
+            term_print_int((int)stats.rx_packets); term_print("/");
+            term_print_int((int)stats.rx_errors); term_print("/");
+            term_print_int((int)stats.rx_dropped); term_print("\n");
+            return;
+        }
+        if (!net_is_ready()) {
+            term_print("Network: RTL8139 is active, waiting for DHCP/configuration\n");
+            term_print("TX packets/errors/timeouts: ");
+            term_print_int((int)stats.tx_packets); term_print("/");
+            term_print_int((int)stats.tx_errors); term_print("/");
+            term_print_int((int)stats.tx_timeouts); term_print("\nRX packets/errors/dropped: ");
+            term_print_int((int)stats.rx_packets); term_print("/");
+            term_print_int((int)stats.rx_errors); term_print("/");
+            term_print_int((int)stats.rx_dropped); term_print("\n");
+            return;
+        }
+        net_get_ipv4(ip);
+        net_get_mac(mac);
+        term_print("Network: configured\nIPv4: ");
+        term_print_int(ip[0]); term_print_char('.');
+        term_print_int(ip[1]); term_print_char('.');
+        term_print_int(ip[2]); term_print_char('.');
+        term_print_int(ip[3]); term_print("\nMAC: ");
+        for (int i = 0; i < 6; ++i) {
+            static const char hex[] = "0123456789ABCDEF";
+            term_print_char(hex[(mac[i] >> 4) & 0x0F]);
+            term_print_char(hex[mac[i] & 0x0F]);
+            if (i != 5) term_print_char(':');
+        }
+        term_print("\nTX packets/errors/timeouts: ");
+        term_print_int((int)stats.tx_packets); term_print("/");
+        term_print_int((int)stats.tx_errors); term_print("/");
+        term_print_int((int)stats.tx_timeouts); term_print("\nRX packets/errors/dropped: ");
+        term_print_int((int)stats.rx_packets); term_print("/");
+        term_print_int((int)stats.rx_errors); term_print("/");
+        term_print_int((int)stats.rx_dropped); term_print("\n");
+        return;
+    }
+    if (strcmp(command, "ping") == 0) {
+        uint32_t rtt = 0;
+        if (!args || !*args) {
+            term_print("Usage: ping <IPv4 address>\n");
+        } else {
+            int ping_result = net_ping(args, 1500u, &rtt);
+            if (ping_result == 0) {
+                term_print("Reply from "); term_print(args);
+                term_print(": time="); term_print_int((int)rtt); term_print(" ms\n");
+            } else if (ping_result == -2) {
+                term_print("Request timed out\n");
+            } else {
+                term_print("Ping failed: check network configuration and address\n");
+            }
+        }
+        return;
+    }
 
     if (strcmp(command, "help") == 0) {
        term_print("Commands aviable: \n");
@@ -697,10 +835,14 @@ void term_execute(const char *cmd) {
        term_print("echo - echo, just echo\n");
        term_print("tcc <source.c> [-o output] - compile C\n");
        term_print("./program - run executable\n");
+       term_print("command [args] - run program from /usr/bin\n");
        term_print("gui - enter graphical desktop\n");
        term_print("guioff - return to fullscreen terminal\n");
        term_print("terminal - open a new terminal session window\n");
        term_print("files / fm - open the file manager\n");
+       term_print("browser / web - open IPSOS Browser\n");
+       term_print("net - show network configuration\n");
+       term_print("ping <IPv4> - send an ICMP echo request\n");
        term_print("make [clean|all|install] - build and install IPSOS kernel\n");
        term_print("reboot - restart IPSOS \n");
     }
@@ -917,20 +1059,51 @@ void term_execute(const char *cmd) {
         if (mkdir(target_path) == 0) {
         }
     }
+    /* Explicit paths keep their existing behavior. */
     if (command[0] == '.' && command[1] == '/') {
         char target_path[256];
         build_path(target_path, command + 2);
         int result = exec_elf(target_path, args);
-        if (result < 0) {
+        if (result < 0)
             term_print("EXEC: failed\n");
-        }
-    } else if (command[0] == '/') {
+        return;
+    }
+    if (command[0] == '/') {
         char target_path[256];
         build_path(target_path, command);
         int result = exec_elf(target_path, args);
-        if (result < 0) {
+        if (result < 0)
             term_print("EXEC: failed\n");
+        return;
+    }
+
+    /* Do not shadow IPSOS built-in commands with files in /usr/bin. */
+    if (term_is_builtin_command(command))
+        return;
+
+    /* Search /usr/bin when the command has no explicit path. */
+    {
+        char target_path[256];
+        uint8_t file_type = TYPE_FREE;
+        size_t command_length = strlen(command);
+
+        if (command_length + sizeof("/usr/bin/") > sizeof(target_path)) {
+            term_print("Command name is too long\n");
+            return;
         }
+
+        strcpy(target_path, "/usr/bin/");
+        strcat(target_path, command);
+
+        if (ips_stat_path(target_path, &file_type, 0) != 0 ||
+            file_type != TYPE_FILE) {
+            term_print(command);
+            term_print(": command not found\n");
+            return;
+        }
+
+        if (exec_elf(target_path, args) < 0)
+            term_print("EXEC: failed\n");
     }
 }
 
@@ -1013,16 +1186,26 @@ void term_run(void)
                 focused->key_handler(focused, key);
             else if (key && focused_session)
                 term_handle_session_key(focused_session, key);
-            else if (!focused) {
-                /* If every GUI window was closed, return to the console. */
+            else if (!focused && !wm_has_open_windows()) {
+                /* Return to the console only when every window is closed.
+                   Minimized windows remain on the taskbar and keep the GUI alive. */
                 term_gui_disable();
             }
         } else if (key) {
             term_handle_session_key(active_session, key);
         }
 
+        {
+            int start_action = wm_take_start_action();
+            if (start_action == 1) term_execute("terminal");
+            else if (start_action == 2) file_manager_open();
+            else if (start_action == 3) file_manager_open_at("/usr/bin");
+            else if (start_action == 4) wm_open_about_window();
+        }
+
         editor_poll();
         file_manager_poll();
+        browser_poll();
         if (!key)
             task_yield();
     }

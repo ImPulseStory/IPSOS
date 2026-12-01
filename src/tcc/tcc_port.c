@@ -323,6 +323,10 @@ static void tcc_register_symbols(TCCState *state)
     TCC_SYMBOL(window_destroy);
     TCC_SYMBOL(window_show);
     TCC_SYMBOL(window_hide);
+    TCC_SYMBOL(window_minimize);
+    TCC_SYMBOL(window_toggle_maximize);
+    TCC_SYMBOL(window_is_minimized);
+    TCC_SYMBOL(window_is_maximized);
     TCC_SYMBOL(window_is_open);
     TCC_SYMBOL(window_set_title);
     TCC_SYMBOL(window_set_position);
@@ -794,11 +798,11 @@ int ips_tcc_compile(const char *arguments)
         tcc_set_output_type(state, TCC_OUTPUT_EXE) < 0)
         goto cleanup;
 
+    tcc_add_include_path(state, "/usr/include");
+    tcc_add_include_path(state, "/usr/include/tcc");
     tcc_add_include_path(state, "/src/IPSOS/src/include");
     tcc_add_include_path(state, "/src/IPSOS/src/tcc/tinycc/include");
     tcc_add_include_path(state, "/src/IPSOS/src/tcc/tinycc");
-    tcc_add_include_path(state, "/include");
-    tcc_add_include_path(state, "/include/tcc");
     tcc_add_library_path(state, "/src/IPSOS/src/tcc/tinycc");
     tcc_add_library_path(state, "/lib");
 

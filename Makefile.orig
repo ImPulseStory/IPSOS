@@ -1,0 +1,116 @@
+# IPSOS host build. The same Buildfile is consumed by the in-guest TCC make.
+CROSS ?= i686-elf-
+CC = $(CROSS)gcc
+LD = $(CROSS)ld
+OBJCOPY = $(CROSS)objcopy
+NASM ?= nasm
+PYTHON ?= python3
+SYNC_FORCE ?= 0
+SYNC_AFTER_RUN ?= 1
+
+QEMU ?= qemu-system-i386
+QEMU_MEMORY ?= 256M
+QEMU_GPU ?= virtio-gpu-pci,xres=1280,yres=800,edid=on
+QEMU_DISPLAY ?= gtk,full-screen=on,zoom-to-fit=on
+QEMU_VIRGL_GPU ?= virtio-gpu-gl,xres=1280,yres=800,edid=on
+QEMU_VIRGL_DISPLAY ?= gtk,gl=on,full-screen=on,zoom-to-fit=on
+IMAGE ?= ipsos.img
+
+.PHONY: all build disk-init disk-update sync-to-image sync-from-image sync-check repair-dirs install host-install clean format-disk check-image run run-virgl rungdb rungdb-virgl test-selfhost test-sync-dirs test-sync-transaction test-sync-incremental test-fat32 sync-inspect
+
+# `all` builds the host reference kernel, syncs sources first, then stages the
+# image. This order prevents a rejected source-sync from changing the boot slot.
+all: build disk-init
+ifeq ($(SYNC_FORCE),1)
+	$(PYTHON) tools/fat32_sync.py to --image $(IMAGE) --project . --force
+	$(PYTHON) tools/host_build.py stage-image --image $(IMAGE) --force-kernel
+else
+	$(PYTHON) tools/fat32_sync.py to --image $(IMAGE) --project .
+	$(PYTHON) tools/host_build.py stage-image --image $(IMAGE)
+endif
+
+build:
+	$(PYTHON) tools/host_build.py build --cc $(CC) --ld $(LD) --objcopy $(OBJCOPY) --nasm $(NASM)
+
+disk-init:
+	$(PYTHON) -c 'from pathlib import Path; p=Path("$(IMAGE)"); p.parent.mkdir(parents=True,exist_ok=True); f=p.open("a+b"); f.truncate(max(f.seek(0,2),64*1024*1024)); f.close()'
+
+disk-update: build disk-init
+	$(PYTHON) tools/host_build.py stage-image --image $(IMAGE)
+
+sync-to-image: disk-init
+ifeq ($(SYNC_FORCE),1)
+	$(PYTHON) tools/fat32_sync.py to --image $(IMAGE) --project . --force
+else
+	$(PYTHON) tools/fat32_sync.py to --image $(IMAGE) --project .
+endif
+
+# Run only after QEMU has exited. This imports guest edits back into the host
+# checkout and backs up replaced host files under .host-sync-backup/.
+sync-from-image:
+	$(PYTHON) tools/fat32_sync.py from --image $(IMAGE) --project .
+
+sync-check:
+	$(PYTHON) tools/fat32_sync.py check --image $(IMAGE) --project .
+
+# On the host, install means prepare ipsos.img. Inside the guest, `make install`
+# writes the just-built kernel to the active BIOS boot slot.
+install: all
+
+# Explicitly replace guest sources and active kernel with the host checkout/build.
+host-install: build disk-init
+	$(PYTHON) tools/fat32_sync.py to --image $(IMAGE) --project . --force
+	$(PYTHON) tools/host_build.py stage-image --image $(IMAGE) --force-kernel
+
+clean:
+	rm -rf build bin
+
+format-disk:
+	rm -f $(IMAGE)
+	$(PYTHON) -c 'from pathlib import Path; p=Path("$(IMAGE)"); p.write_bytes(bytes(64*1024*1024))'
+
+# Running an already prepared image must not rebuild the host kernel or sync
+# the complete source tree before every QEMU launch.
+check-image:
+	@test -s "$(IMAGE)" || { echo "Disk image '$(IMAGE)' is missing or empty. Run 'make all' once to build and prepare it."; exit 1; }
+
+# `make run` only boots the current image. Guest source edits are imported
+# after QEMU exits unless SYNC_AFTER_RUN=0 is explicitly requested.
+run: check-image
+	@$(QEMU) -m $(QEMU_MEMORY) -vga none -device $(QEMU_GPU) -display $(QEMU_DISPLAY) -drive file=$(IMAGE),format=raw,if=ide,index=0 -netdev user,id=ipsosnet -device rtl8139,netdev=ipsosnet -debugcon stdio -no-shutdown; qrc=$$?; \
+	if [ "$(SYNC_AFTER_RUN)" = "1" ]; then $(PYTHON) tools/fat32_sync.py from --image $(IMAGE) --project .; src=$$?; else src=0; fi; \
+	test $$qrc -eq 0 || exit $$qrc; exit $$src
+
+run-virgl: check-image
+	@$(QEMU) -m $(QEMU_MEMORY) -vga none -device $(QEMU_VIRGL_GPU) -display $(QEMU_VIRGL_DISPLAY) -drive file=$(IMAGE),format=raw,if=ide,index=0 -netdev user,id=ipsosnet -device rtl8139,netdev=ipsosnet -debugcon stdio -no-shutdown; qrc=$$?; \
+	if [ "$(SYNC_AFTER_RUN)" = "1" ]; then $(PYTHON) tools/fat32_sync.py from --image $(IMAGE) --project .; src=$$?; else src=0; fi; \
+	test $$qrc -eq 0 || exit $$qrc; exit $$src
+
+rungdb: check-image
+	@$(QEMU) -m $(QEMU_MEMORY) -vga none -device $(QEMU_GPU) -display $(QEMU_DISPLAY) -drive file=$(IMAGE),format=raw,if=ide,index=0 -netdev user,id=ipsosnet -device rtl8139,netdev=ipsosnet -debugcon stdio -no-shutdown -s -S; qrc=$$?; \
+	if [ "$(SYNC_AFTER_RUN)" = "1" ]; then $(PYTHON) tools/fat32_sync.py from --image $(IMAGE) --project .; src=$$?; else src=0; fi; \
+	test $$qrc -eq 0 || exit $$qrc; exit $$src
+
+rungdb-virgl: check-image
+	@$(QEMU) -m $(QEMU_MEMORY) -vga none -device $(QEMU_VIRGL_GPU) -display $(QEMU_VIRGL_DISPLAY) -drive file=$(IMAGE),format=raw,if=ide,index=0 -netdev user,id=ipsosnet -device rtl8139,netdev=ipsosnet -debugcon stdio -no-shutdown -s -S; qrc=$$?; \
+	if [ "$(SYNC_AFTER_RUN)" = "1" ]; then $(PYTHON) tools/fat32_sync.py from --image $(IMAGE) --project .; src=$$?; else src=0; fi; \
+	test $$qrc -eq 0 || exit $$qrc; exit $$src
+
+# Rebuild a native host TCC from the vendored sources, compile every Buildfile
+# entry with it, then use its internal ELF linker. This is an offline self-host
+# regression test; it does not touch ipsos.img.
+test-selfhost:
+	$(PYTHON) tools/test_selfhost.py
+
+# Compatibility target: a normal FAT32 sync already creates missing system directories.
+repair-dirs:
+	$(PYTHON) tools/fat32_sync.py to --image $(IMAGE) --project .
+
+
+# FAT32 round-trip, LFN, migration, backup and sync regression suite.
+test-sync-incremental test-sync-dirs test-sync-transaction test-fat32:
+	$(PYTHON) tools/test_fat32_sync.py
+
+# Show the FAT32 guest root directory tree and verify /src/IPSOS placement.
+sync-inspect:
+	$(PYTHON) tools/fat32_sync.py inspect --image $(IMAGE)

@@ -4,6 +4,9 @@
 #include "../../include/gfx.h"
 #include "../../include/ipsfs.h"
 #include "../../include/keyboard.h"
+#include "../../include/fcntl.h"
+#include "../../include/unistd.h"
+#include "../../include/exec.h"
 #include <stdint.h>
 #include <string.h>
 
@@ -208,7 +211,20 @@ static void fm_open_selected(void)
         strcpy(fm_path, target);
         fm_refresh();
     } else {
-        run(target);
+        uint8_t magic[4];
+        int fd = open(target, O_RDONLY);
+        ssize_t got = fd >= 0 ? read(fd, magic, sizeof(magic)) : -1;
+        if (fd >= 0) close(fd);
+
+        if (got == 4 && magic[0] == 0x7Fu && magic[1] == 'E' &&
+            magic[2] == 'L' && magic[3] == 'F') {
+            int result = exec_elf(target, "");
+            if (result == 0) strcpy(fm_status, "Program finished");
+            else strcpy(fm_status, "Program returned an error");
+            fm_invalidate();
+        } else {
+            run(target);
+        }
     }
 }
 
@@ -304,6 +320,7 @@ static void fm_key_event(Window_t *window, int key)
 static void fm_mouse_event(Window_t *window, int client_x, int client_y, int buttons)
 {
     int row;
+    int visible_rows;
     (void)buttons;
     if (!window || window != fm_window || window->closed) return;
 
@@ -324,8 +341,10 @@ static void fm_mouse_event(Window_t *window, int client_x, int client_y, int but
     }
 
     if (client_y < FM_LIST_TOP) return;
+    visible_rows = (window->h - 23 - FM_LIST_TOP - 28) / FM_ROW_HEIGHT;
+    if (visible_rows <= 0) return;
     row = (client_y - FM_LIST_TOP) / FM_ROW_HEIGHT;
-    if (row >= 0) {
+    if (row >= 0 && row < visible_rows) {
         row += fm_scroll;
         if (row < fm_entry_count) {
             fm_selected = row;
@@ -334,11 +353,35 @@ static void fm_mouse_event(Window_t *window, int client_x, int client_y, int but
     }
 }
 
-void file_manager_open(void)
+void file_manager_open_at(const char *path)
 {
     int sw, sh, ww, wh;
+    uint8_t type = TYPE_DIR;
+    uint32_t path_length = 0;
+
+    if (!path || !path[0]) path = "/";
+    while (path[path_length] && path_length < FM_PATH_SIZE - 1)
+        ++path_length;
+    if (path[path_length]) {
+        strcpy(fm_status, "Path is too long");
+        path = "/";
+    }
+
+    if (ips_stat_path(path, &type, NULL) != 0 || type != TYPE_DIR) {
+        strcpy(fm_status, "Directory not found");
+        path = "/";
+    }
+
+    memcpy(fm_path, path, strlen(path) + 1u);
+
+    if (fm_window && fm_window->closed) {
+        wm_destroy(fm_window);
+        fm_window = 0;
+    }
     if (fm_window && !fm_window->closed) {
-        wm_focus(fm_window);
+        fm_refresh();
+        if (fm_window->minimized) wm_show(fm_window);
+        else wm_focus(fm_window);
         return;
     }
 
@@ -347,9 +390,8 @@ void file_manager_open(void)
     ww = sw > 1000 ? 760 : sw - 40;
     wh = sh > 700 ? 560 : sh - 60;
     if (ww < 320) ww = sw;
-    if (wh < 240) wh = sh;
-
-    fm_window = wm_create((sw - ww) / 2, (sh - wh) / 2,
+    if (wh < 240) wh = sh - 34;
+    fm_window = wm_create((sw - ww) / 2, (sh - wh - 34) / 2,
                           ww, wh, "IPSOS File Manager", 1);
     if (!fm_window) return;
     wm_set_renderer(fm_window, fm_render);
@@ -358,6 +400,11 @@ void file_manager_open(void)
     fm_refresh();
     wm_focus(fm_window);
     fm_invalidate();
+}
+
+void file_manager_open(void)
+{
+    file_manager_open_at("/");
 }
 
 void file_manager_poll(void)

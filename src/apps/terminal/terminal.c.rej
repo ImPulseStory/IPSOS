@@ -1,0 +1,102 @@
+--- src/apps/terminal/terminal.c
++++ src/apps/terminal/terminal.c
+@@ -7,6 +7,8 @@
+ #include "../../include/task.h"
+ #include "../../include/io.h"
+ #include "../file_manager/file_manager.h"
++#include "../browser/browser.h"
++#include "../../include/net.h"
+ #include "../edit/edit.h"
+ #include <stdint.h>
+ 
+@@ -246,7 +248,7 @@
+ 
+     if (!path) return -1;
+ 
+-    if (read_file(path, binary_buffer, sizeof(binary_buffer), &binary_size) != 0) {
++    if (read_file(path, (char *)binary_buffer, sizeof(binary_buffer), &binary_size) != 0) {
+         term_print("RUN: cannot read file\n");
+         return -1;
+     }
+@@ -257,6 +259,11 @@
+ 
+     uint32_t code_size = *(uint32_t*)(binary_buffer + 0);
+     uint32_t data_size = *(uint32_t*)(binary_buffer + 4);
++    if (code_size < 6u || code_size > binary_size - 8u ||
++        data_size > binary_size - 8u - code_size) {
++        term_print("RUN: invalid binary layout\n");
++        return -1;
++    }
+ 
+     uint8_t* code = binary_buffer + 8;
+     uint8_t* data = binary_buffer + 8 + code_size;
+@@ -699,6 +706,51 @@
+         file_manager_open();
+         return;
+     }
++    if (strcmp(command, "browser") == 0 || strcmp(command, "web") == 0) {
++        if (!gui_mode) term_gui_enable();
++        browser_open();
++        return;
++    }
++    if (strcmp(command, "net") == 0) {
++        uint8_t ip[4];
++        uint8_t mac[6];
++        if (!net_is_ready()) {
++            term_print("Network: adapter may be present, waiting for DHCP/configuration\n");
++            return;
++        }
++        net_get_ipv4(ip);
++        net_get_mac(mac);
++        term_print("Network: configured\nIPv4: ");
++        term_print_int(ip[0]); term_print_char('.');
++        term_print_int(ip[1]); term_print_char('.');
++        term_print_int(ip[2]); term_print_char('.');
++        term_print_int(ip[3]); term_print("\nMAC: ");
++        for (int i = 0; i < 6; ++i) {
++            static const char hex[] = "0123456789ABCDEF";
++            term_print_char(hex[(mac[i] >> 4) & 0x0F]);
++            term_print_char(hex[mac[i] & 0x0F]);
++            if (i != 5) term_print_char(':');
++        }
++        term_print("\n");
++        return;
++    }
++    if (strcmp(command, "ping") == 0) {
++        uint32_t rtt = 0;
++        if (!args || !*args) {
++            term_print("Usage: ping <IPv4 address>\n");
++        } else {
++            int ping_result = net_ping(args, 1500u, &rtt);
++            if (ping_result == 0) {
++                term_print("Reply from "); term_print(args);
++                term_print(": time="); term_print_int((int)rtt); term_print(" ms\n");
++            } else if (ping_result == -2) {
++                term_print("Request timed out\n");
++            } else {
++                term_print("Ping failed: check network configuration and address\n");
++            }
++        }
++        return;
++    }
+ 
+     if (strcmp(command, "help") == 0) {
+        term_print("Commands aviable: \n");
+@@ -720,6 +772,9 @@
+        term_print("guioff - return to fullscreen terminal\n");
+        term_print("terminal - open a new terminal session window\n");
+        term_print("files / fm - open the file manager\n");
++       term_print("browser / web - open IPSOS Browser\n");
++       term_print("net - show network configuration\n");
++       term_print("ping <IPv4> - send an ICMP echo request\n");
+        term_print("make [clean|all|install] - build and install IPSOS kernel\n");
+        term_print("reboot - restart IPSOS \n");
+     }
+@@ -1073,6 +1128,7 @@
+ 
+         editor_poll();
+         file_manager_poll();
++        browser_poll();
+         if (!key)
+             task_yield();
+     }
