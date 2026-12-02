@@ -57,6 +57,7 @@ static task_t *current_task;
 static uint32_t next_task_id = 1u;
 static uint32_t next_group_id = 1u;
 static uint32_t scheduler_ticks;
+static uint64_t scheduler_ticks_extended;
 static uint32_t round_robin_cursor;
 static uint32_t scheduler_ready;
 
@@ -221,6 +222,7 @@ void task_init(void)
     }
 
     scheduler_ticks = 0;
+    scheduler_ticks_extended = 0;
     round_robin_cursor = 0;
     next_task_id = 2u;
     next_group_id = 1u;
@@ -331,6 +333,11 @@ void task_sleep(uint32_t milliseconds)
     task_yield();
 }
 
+uint64_t task_uptime_ms(void)
+{
+    return scheduler_ticks_extended * 10u;
+}
+
 void task_exit(void)
 {
     uint32_t flags;
@@ -389,8 +396,10 @@ uint32_t *task_schedule(uint32_t *saved_esp, uint32_t from_timer)
     if (!scheduler_ready || !current_task)
         return saved_esp;
 
-    if (from_timer)
+    if (from_timer) {
         ++scheduler_ticks;
+        ++scheduler_ticks_extended;
+    }
 
     current_task->saved_esp = saved_esp;
     ips_fpu_save(current_task->fpu_state);

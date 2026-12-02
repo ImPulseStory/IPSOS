@@ -21,6 +21,25 @@
 #define KERNEL_SECTORS     1144u
 #define KERNEL_MAX_BYTES   (KERNEL_SECTORS * 512u)
 #define BUILD_HASH_PATH     BUILD_DIR "/build.hash"
+#define BROWSER_SOURCE      PROJECT_ROOT "/src/apps/browser/browser_app.c"
+#define BROWSER_ENGINE      PROJECT_ROOT "/src/apps/browser/browser_engine.c"
+#define BROWSER_JS_SOURCE  PROJECT_ROOT "/src/apps/browser/browser_js.c"
+#define TLS_CLIENT_SOURCE  PROJECT_ROOT "/src/apps/net/tls_client.c"
+#define HTTP_CLIENT_SOURCE PROJECT_ROOT "/src/apps/net/http_client.c"
+#define TLS_INCLUDE_CONFIG "-I external/config"
+#define TLS_INCLUDE_MBED   "-I external/include"
+#define TLS_INCLUDE_BUILTIN "-I external/include/builtin"
+#define TLS_LIB_PATH      "-L external/lib/i386"
+#define TLS_LIBS          "-l mbedtls -l mbedx509 -l mbedcrypto"
+#define BROWSER_OUTPUT      "/usr/bin/browser"
+#define GET_SOURCE          PROJECT_ROOT "/src/apps/get/get_app.c"
+#define GET_HTTP_SOURCE     PROJECT_ROOT "/src/apps/get/http_response.c"
+#define GET_OUTPUT          "/usr/bin/get"
+#define IMGVIEW_SOURCE      PROJECT_ROOT "/src/apps/imgview/imgview.c"
+#define IMGVIEW_IMPL        PROJECT_ROOT "/src/apps/imgview/stb_image_impl.c"
+#define IMGVIEW_OUTPUT      "/usr/bin/imgview"
+#define APPS_MANIFEST        "/etc/ipsos/packages.conf"
+#define APPS_MANIFEST_TMP    "/etc/ipsos/packages.conf.new"
 
 typedef struct {
     char kind[4];
@@ -241,6 +260,207 @@ static int make_all(void)
     return 0;
 }
 
+static int make_build_elf(const char *label, const char *sources, const char *output)
+{
+    char command[2048];
+    FILE *f;
+    uint8_t ident[5];
+    long size;
+    if (ensure_dir("/usr") != 0 && !path_exists("/usr")) return -1;
+    if (ensure_dir("/usr/bin") != 0 && !path_exists("/usr/bin")) return -1;
+    make_print("IPSOS Make: building standalone ");
+    make_print(label);
+    make_print(" ELF\n");
+    if (snprintf(command, sizeof(command), "-Os %s -o %s", sources, output) < 0)
+        return -1;
+    if (ips_tcc_compile(command) != 0) {
+        make_print("make: TCC compilation/link failed\n");
+        return -1;
+    }
+    f = fopen(output, "rb");
+    if (!f) return -1;
+    if (fread(ident, 1, sizeof(ident), f) != sizeof(ident) ||
+        ident[0] != 0x7Fu || ident[1] != 'E' || ident[2] != 'L' ||
+        ident[3] != 'F' || ident[4] != 1u) {
+        fclose(f);
+        make_print("make: output is not an ELF32 executable\n");
+        return -1;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    size = ftell(f);
+    fclose(f);
+    if (size <= 0 || size > (1024L * 1024L)) {
+        make_print("make: executable exceeds the 1 MiB ELF loader read limit\n");
+        return -1;
+    }
+    term_print(label);
+    term_print(" build successful: ");
+    term_print_int((int)size);
+    make_print(" bytes -> ");
+    make_print(output);
+    make_print("\n");
+    return 0;
+}
+
+static int make_browser(void)
+{
+    return make_build_elf("Browser",
+        BROWSER_SOURCE " " BROWSER_ENGINE " " BROWSER_JS_SOURCE " "
+        TLS_CLIENT_SOURCE " " HTTP_CLIENT_SOURCE " "
+        TLS_INCLUDE_CONFIG " " TLS_INCLUDE_MBED " " TLS_INCLUDE_BUILTIN " "
+        TLS_LIB_PATH " " TLS_LIBS,
+        BROWSER_OUTPUT);
+}
+
+static int make_get(void)
+{
+    return make_build_elf("GET utility", GET_SOURCE " " GET_HTTP_SOURCE " "
+                          TLS_CLIENT_SOURCE " " HTTP_CLIENT_SOURCE " "
+                          TLS_INCLUDE_CONFIG " " TLS_INCLUDE_MBED " " TLS_INCLUDE_BUILTIN " "
+                          TLS_LIB_PATH " " TLS_LIBS,
+                          GET_OUTPUT);
+}
+
+static int make_imgview(void)
+{
+    return make_build_elf("PNG/JPEG image viewer",
+                          IMGVIEW_SOURCE " " IMGVIEW_IMPL,
+                          IMGVIEW_OUTPUT);
+}
+
+/* Build only optional userland programs; never rebuild or flash the kernel. */
+static int make_apps(void)
+{
+    if (make_browser() != 0) return -1;
+    if (make_get() != 0) return -1;
+    if (make_imgview() != 0) return -1;
+    make_print("Userland build complete (browser, get, imgview)\n");
+    return 0;
+}
+
+static int make_ensure_directory(const char *path)
+{
+    uint8_t type = TYPE_FREE;
+    if (ips_stat_path(path, &type, NULL) == 0)
+        return type == TYPE_DIR ? 0 : -1;
+    return ips_mkdir(path);
+}
+
+static int make_setup_dirs(void)
+{
+    static const char *dirs[] = {
+        "/usr", "/usr/bin", "/usr/lib", "/usr/lib/ipsos",
+        "/usr/share", "/usr/share/ipsos",
+        "/etc", "/etc/ipsos", "/etc/ssl", "/etc/ssl/certs",
+        "/var", "/var/lib", "/var/lib/ipsos",
+        "/var/cache", "/var/cache/ipsos", "/var/log", "/var/log/ipsos"
+    };
+    for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
+        if (make_ensure_directory(dirs[i]) != 0) {
+            make_print("make setup: cannot create ");
+            make_print(dirs[i]);
+            make_print("\n");
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int make_write_manifest(void)
+{
+    static const char manifest[] =
+        "format=2\n"
+        "manager=ipsos-make\n"
+        "browser=/usr/bin/browser\n"
+        "get=/usr/bin/get\n"
+        "imgview=/usr/bin/imgview\n"
+        "tls=mbedtls-4.1.2\n"
+        "trust_store=/etc/ssl/certs/ca-certificates.crt\n";
+    FILE *f;
+    int ok;
+
+    (void)remove(APPS_MANIFEST_TMP);
+    f = fopen(APPS_MANIFEST_TMP, "wb");
+    if (!f) return -1;
+    ok = fwrite(manifest, 1, sizeof(manifest) - 1u, f) == sizeof(manifest) - 1u;
+    if (ok && fflush(f) != 0) ok = 0;
+    if (fclose(f) != 0) ok = 0;
+    if (!ok) {
+        (void)remove(APPS_MANIFEST_TMP);
+        return -1;
+    }
+
+    /* The FAT32 rename helper does not replace existing files. */
+    (void)remove(APPS_MANIFEST);
+    if (rename(APPS_MANIFEST_TMP, APPS_MANIFEST) != 0) {
+        (void)remove(APPS_MANIFEST_TMP);
+        return -1;
+    }
+    return 0;
+}
+
+static int make_copy_file(const char *source, const char *destination)
+{
+    FILE *input = NULL, *output = NULL;
+    uint8_t buffer[2048];
+    size_t count;
+    int ok = 1;
+    input = fopen(source, "rb");
+    if (!input) return -1;
+    (void)remove(destination);
+    output = fopen(destination, "wb");
+    if (!output) { fclose(input); return -1; }
+    while ((count = fread(buffer, 1u, sizeof(buffer), input)) != 0u) {
+        if (fwrite(buffer, 1u, count, output) != count) { ok = 0; break; }
+    }
+    if (ferror(input)) ok = 0;
+    if (fflush(output) != 0) ok = 0;
+    if (fclose(input) != 0) ok = 0;
+    if (fclose(output) != 0) ok = 0;
+    if (!ok) { (void)remove(destination); return -1; }
+    return 0;
+}
+
+static int make_install_default_trust_store(void)
+{
+    const char *source = PROJECT_ROOT "/external/certs/cacert.pem";
+    const char *destination = "/etc/ssl/certs/ca-certificates.crt";
+    if (path_exists(destination)) {
+        make_print("TLS: preserving existing CA trust store\n");
+        return 0;
+    }
+    if (make_copy_file(source, destination) != 0) {
+        make_print("TLS: cannot install bundled CA roots\n");
+        return -1;
+    }
+    make_print("TLS: installed default CA trust store\n");
+    return 0;
+}
+
+static int make_setup(void)
+{
+    make_print("IPSOS setup: preparing userland directories\n");
+    if (make_setup_dirs() != 0) return -1;
+    if (make_install_default_trust_store() != 0) return -1;
+    if (make_apps() != 0) return -1;
+    if (make_write_manifest() != 0) {
+        make_print("make setup: could not write package manifest\n");
+        return -1;
+    }
+    make_print("Setup complete. Installed: browser, get, imgview, TLS 1.2/1.3 client\n");
+    make_print("TLS verification is mandatory; the CA trust store is installed.\n");
+    return 0;
+}
+
+static void make_list(void)
+{
+    make_print("IPSOS userland packages\n");
+    make_print("  browser  available  /usr/bin/browser\n");
+    make_print("  get      available  /usr/bin/get\n");
+    make_print("  imgview  available  /usr/bin/imgview (PNG/JPEG)\n");
+    make_print("  tls      installed   Mbed TLS 4.1.2 (TLS 1.2/1.3 client)\n");
+}
+
 static int make_install(void)
 {
     FILE *f;
@@ -347,6 +567,12 @@ int ips_make_command(const char *arguments)
         return 0;
     }
     if (strcmp(action,"install")==0) return make_install();
-    make_print("Usage: make [clean|all|install]\n");
+    if (strcmp(action,"browser")==0) return make_browser();
+    if (strcmp(action,"get")==0) return make_get();
+    if (strcmp(action,"imgview")==0) return make_imgview();
+    if (strcmp(action,"apps")==0) return make_apps();
+    if (strcmp(action,"setup")==0) return make_setup();
+    if (strcmp(action,"list")==0) { make_list(); return 0; }
+    make_print("Usage: make [clean|all|install|browser|get|imgview|apps|setup|list]\n");
     return -1;
 }

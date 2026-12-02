@@ -30,12 +30,14 @@ int main(void)
         ".clearreset { background-color: #445566; background-color: transparent; text-align: left; }"
         "@media screen { h2 { color: #123456; } }"
         "@media print { h2 { color: #ff00ff; } }"
-        ".clearreset { background-color: #445566; background-color: transparent; text-align: left; }"
-        "@media screen { h2 { color: #123456; } }"
-        "@media print { h2 { color: #ff00ff; } }"
         "a { color: #0000ff; text-decoration: underline; }"
         ".gone { display: none; }"
         ".strike { text-decoration: line-through; }"
+        ".capitalize { text-transform: capitalize; }"
+        ".alpha-list { list-style-type: lower-alpha; }"
+        ".circle-list { list-style-type: circle; }"
+        ".indented { text-indent: 24px; }"
+        ".justified { text-align: justify; }"
         "div > span { background-color: #112233; }"
         "#wrap .mid > a.special { color: rgb(0, 170, 0); }"
         "input[type=\"text\"] { color: #00ff00; }"
@@ -45,6 +47,11 @@ int main(void)
         "<p class=\"note clearreset\">Hello <a href=\"/go?a=1&amp;b=2\">link</a></p>"
         "<h2>Screen media</h2>"
         "<p><span class=\"strike\">Removed by CSS</span> <del>Deleted semantically</del></p>"
+        "<p><span class=\"capitalize\">ipsos browser engine</span> <mark>Important</mark></p>"
+        "<p class=\"indented\">Indented paragraph</p>"
+        "<p class=\"justified\">This paragraph has several words that should spread across wrapped lines.</p>"
+        "<ol class=\"alpha-list\"><li>Alpha item</li><li>Beta item</li></ol>"
+        "<ul class=\"circle-list\"><li>Circle item</li></ul>"
         "<div><span>child</span><section><span>deep</span></section></div>"
         "<div class=\"gone\">must not appear</div>"
         "<div id=\"wrap\"><div class=\"mid\"><a class=\"special\" href=\"/target\">Target</a></div></div>"
@@ -99,8 +106,46 @@ int main(void)
     assert(doc.flags[offset] & BROWSER_TEXT_STRIKE);
     offset = find_offset(&doc, "Deleted semantically");
     assert(doc.flags[offset] & BROWSER_TEXT_STRIKE);
+    assert(has_text(&doc, "Ipsos Browser Engine"));
+    assert(has_text(&doc, "a. Alpha item"));
+    assert(has_text(&doc, "b. Beta item"));
+    assert(has_text(&doc, "o Circle item"));
+    offset = find_offset(&doc, "Important");
+    assert(doc.backgrounds[offset] == 0xFFFF88u);
     offset = find_offset(&doc, "Target");
     assert(doc.colors[offset] == 0x00aa00u);
+    offset = find_offset(&doc, "Indented paragraph");
+    assert(offset >= 3u && doc.text[offset - 1u] == ' ' &&
+           doc.text[offset - 2u] == ' ' && doc.text[offset - 3u] == ' ');
+    offset = find_offset(&doc, "This paragraph");
+    assert(doc.alignments[offset] == 3u);
+
+    {
+        const char *semantic_html =
+            "<html><body><dl><dt>Term</dt><dd>Definition</dd></dl>"
+            "<figure><figcaption>Figure caption</figcaption><p>Figure body</p></figure>"
+            "<p><u>Underlined</u> <ins>Inserted</ins> <h6>Heading six</h6></p>"
+            "<div>Before<br><wbr><input type='checkbox' checked>After</div>"
+            "<div>Void tags <source src='a'><track src='b'> remain visible</div>"
+            "</body></html>";
+        assert(browser_engine_parse(&doc, semantic_html, 0, 0xeeeeeeu) == 0);
+        assert(has_text(&doc, "Term\n  Definition"));
+        assert(has_text(&doc, "- Figure caption"));
+        assert(has_text(&doc, "Figure body"));
+        assert(has_text(&doc, "Underlined"));
+        assert(has_text(&doc, "Inserted"));
+        assert(has_text(&doc, "Heading six"));
+        assert(has_text(&doc, "Before\n[x]After"));
+        assert(has_text(&doc, "Void tags remain visible"));
+        offset = find_offset(&doc, "Term");
+        assert(doc.flags[offset] & BROWSER_TEXT_BOLD);
+        offset = find_offset(&doc, "Underlined");
+        assert(doc.flags[offset] & BROWSER_TEXT_UNDERLINE);
+        offset = find_offset(&doc, "Inserted");
+        assert(doc.flags[offset] & BROWSER_TEXT_UNDERLINE);
+        offset = find_offset(&doc, "Heading six");
+        assert(doc.flags[offset] & BROWSER_TEXT_BOLD);
+    }
 
     assert(browser_engine_find_base_href(
         "<html><head><script>var x='<base href=\"/bad/\">';</script>"

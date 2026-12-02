@@ -11,7 +11,7 @@ extern void window_destroy_owner(unsigned int owner_task);
 #include <stdint.h>
 #include <stddef.h>
 
-#define EXEC_FILE_LIMIT (BLOCK_SIZE * DIRECT_BLOCKS)
+#define EXEC_FILE_LIMIT (1024u * 1024u)
 #define EXEC_LOAD_START 0x00C00000u
 #define EXEC_LOAD_END   0x00F00000u
 #define EXEC_MAX_ARGS   16u

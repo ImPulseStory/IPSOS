@@ -12,7 +12,6 @@ CC src/libs/libc.c
 CC src/libs/stdio.c
 CC src/apps/edit/edit.c
 CC src/apps/file_manager/file_manager.c
-CC src/apps/browser/browser.c
 CC src/drivers/pci.c
 CC src/drivers/rtl8139.c
 CC src/net/net.c
@@ -43,6 +42,7 @@ CC src/libs/tcc_sys.c
 CC src/apps/make/make.c
 CC src/apps/make/elf_image.c
 AS src/kernel/kernel_entry.S
+AS src/cpu/rdrand.S
 AS src/cpu/idt_entry.S
 AS src/kernel/fpu.S
 AS src/kernel/setjmp.S
@@ -80,8 +80,8 @@ H src/include/kern_term.h
 H src/include/kernel.h
 H src/include/keyboard.h
 H src/include/net.h
+H src/include/cpu.h
 H src/include/rtl8139.h
-H src/apps/browser/browser.h
 H src/include/libc.h
 H src/include/limits.h
 H src/include/math.h

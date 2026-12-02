@@ -55,6 +55,7 @@ window_demo
 - `window_set_render_callback` — register a callback called by the compositor when the client area needs painting.
 - `window_invalidate` — request client-area repaint.
 - `window_draw_*` — draw relative to the client-area origin; the compositor's clip prevents drawing outside the damaged client region.
+- `window_draw_image(win, x, y, image)` — draw a `GfxImage` at client-relative coordinates; the source pixels are read during the call, and normal window clipping applies.
 
 The current API provides drawing and visibility/lifecycle operations. Per-window
 keyboard and mouse event queues, independent pixel buffers, and a full event loop

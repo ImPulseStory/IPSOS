@@ -12,6 +12,8 @@ typedef struct {
     Window_t *wm_window;
     window_render_fn render;
     window_gl_render_fn gl_render;
+    window_key_fn key_callback;
+    window_mouse_fn mouse_callback;
     uint32_t owner_task;
     uint32_t generation;
     char title[WINDOW_TITLE_CAP];
@@ -104,6 +106,8 @@ window_t window_create(const window_config_t *config)
     slot->wm_window = wm_window;
     slot->render = 0;
     slot->gl_render = 0;
+    slot->key_callback = 0;
+    slot->mouse_callback = 0;
     slot->owner_task = task_get_id();
     strncpy(slot->title, title, WINDOW_TITLE_CAP - 1);
     slot->title[WINDOW_TITLE_CAP - 1] = '\0';
@@ -125,6 +129,8 @@ void window_destroy(window_t window)
     slot->wm_window = 0;
     slot->render = 0;
     slot->gl_render = 0;
+    slot->key_callback = 0;
+    slot->mouse_callback = 0;
     slot->owner_task = 0;
     slot->title[0] = '\0';
     window_irq_restore(flags);
@@ -272,6 +278,54 @@ static void window_gl_render_dispatch(Window_t *wm_window)
     window_irq_restore(flags);
 }
 
+static void window_key_dispatch(Window_t *wm_window, int key)
+{
+    window_api_slot_t *slot = 0;
+    window_key_fn callback = 0;
+    window_t handle = 0;
+    uint32_t flags = window_irq_save();
+    for (int i = 0; i < WINDOW_API_SLOTS; ++i) {
+        if (slots[i].wm_window == wm_window) { slot = &slots[i]; break; }
+    }
+    if (slot) {
+        callback = slot->key_callback;
+        handle = window_make_handle(window_slot_index(slot), slot);
+    }
+    window_irq_restore(flags);
+    if (callback) callback(handle, key);
+}
+
+static void window_mouse_dispatch(Window_t *wm_window, int client_x, int client_y, int buttons)
+{
+    window_api_slot_t *slot = 0;
+    window_mouse_fn callback = 0;
+    window_t handle = 0;
+    uint32_t flags = window_irq_save();
+    for (int i = 0; i < WINDOW_API_SLOTS; ++i) {
+        if (slots[i].wm_window == wm_window) { slot = &slots[i]; break; }
+    }
+    if (slot) {
+        callback = slot->mouse_callback;
+        handle = window_make_handle(window_slot_index(slot), slot);
+    }
+    window_irq_restore(flags);
+    if (callback) callback(handle, client_x, client_y, buttons);
+}
+
+void window_set_input_callbacks(window_t window, window_key_fn key_callback,
+                                 window_mouse_fn mouse_callback)
+{
+    uint32_t flags = window_irq_save();
+    window_api_slot_t *slot = window_slot(window);
+    if (!slot) { window_irq_restore(flags); return; }
+    slot->key_callback = key_callback;
+    slot->mouse_callback = mouse_callback;
+    wm_set_input_handlers(slot->wm_window,
+                          key_callback ? window_key_dispatch : 0,
+                          mouse_callback ? window_mouse_dispatch : 0);
+    window_irq_restore(flags);
+}
+
 void window_set_gl_render_callback(window_t window, window_gl_render_fn callback)
 {
     uint32_t flags = window_irq_save();
@@ -315,10 +369,28 @@ void window_draw_clear(window_t window, unsigned int color)
     gfx_draw_rect(x, y, w, h, color);
 }
 
+void window_draw_char(window_t window, int x, int y, char character,
+                      unsigned int foreground, unsigned int background)
+{
+    int ox, oy;
+    if (window_client_origin(window, &ox, &oy))
+        gfx_draw_char_bg(ox + x, oy + y, character, foreground, background);
+}
+
 void window_draw_pixel(window_t window, int x, int y, unsigned int color)
 {
     int ox, oy;
     if (window_client_origin(window, &ox, &oy)) gfx_draw_pixel(ox + x, oy + y, color);
+}
+
+int window_draw_image(window_t window, int x, int y, const GfxImage *image)
+{
+    int ox, oy;
+    if (!image || !image->pixels || !image->width || !image->height)
+        return -1;
+    if (!window_client_origin(window, &ox, &oy))
+        return -1;
+    return gfx_draw_image(ox + x, oy + y, image);
 }
 
 void window_draw_line(window_t window, int x0, int y0, int x1, int y1, unsigned int color)

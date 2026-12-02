@@ -7,7 +7,6 @@
 #include "../../include/task.h"
 #include "../../include/io.h"
 #include "../file_manager/file_manager.h"
-#include "../browser/browser.h"
 #include "../../include/net.h"
 #include "../../include/rtl8139.h"
 #include "../edit/edit.h"
@@ -695,6 +694,7 @@ void shell_cd(const char* arg) {
         term_print("cd: directory not found\n");
 }
 
+
 static int term_is_builtin_command(const char *name)
 {
     static const char *builtins[] = {
@@ -744,7 +744,8 @@ void term_execute(const char *cmd) {
     }
     if (strcmp(command, "browser") == 0 || strcmp(command, "web") == 0) {
         if (!gui_mode) term_gui_enable();
-        browser_open();
+        if (exec_elf("/usr/bin/browser", "") < 0)
+            term_print("browser: executable not found or invalid; run 'make browser' first\n");
         return;
     }
     if (strcmp(command, "net") == 0) {
@@ -843,7 +844,8 @@ void term_execute(const char *cmd) {
        term_print("browser / web - open IPSOS Browser\n");
        term_print("net - show network configuration\n");
        term_print("ping <IPv4> - send an ICMP echo request\n");
-       term_print("make [clean|all|install] - build and install IPSOS kernel\n");
+       term_print("get <http://URL> <destination> - download a file over HTTP\n");
+       term_print("make [clean|all|install|browser|get|apps|setup|list] - build kernel or install userland apps\n");
        term_print("reboot - restart IPSOS \n");
     }
     if (strcmp(command, "make") == 0) {
@@ -1205,7 +1207,6 @@ void term_run(void)
 
         editor_poll();
         file_manager_poll();
-        browser_poll();
         if (!key)
             task_yield();
     }

@@ -87,17 +87,20 @@ enum tcp_state {
 
 static struct {
     volatile uint8_t state;
-    volatile uint8_t complete;
+    volatile uint8_t peer_closed;
+    volatile uint8_t local_closed;
     volatile uint8_t error;
     uint32_t remote_ip;
     uint16_t remote_port;
     uint16_t local_port;
+    uint16_t remote_mss;
     uint32_t iss;
     volatile uint32_t snd_nxt;
     volatile uint32_t snd_una;
     volatile uint32_t rcv_nxt;
     volatile uint32_t last_activity;
     uint8_t data[NET_TCP_DATA_MAX];
+    volatile uint32_t data_head;
     volatile uint32_t data_length;
 } tcp_client;
 
@@ -188,14 +191,6 @@ static int ipv4_parse(const char *text, uint32_t *result)
     if (parts[0] > 255u || parts[1] > 255u || parts[2] > 255u) return -1;
     *result = (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3];
     return 0;
-}
-
-static void ipv4_format(uint32_t ip, char *out, uint32_t capacity)
-{
-    if (!out || capacity < 16u) return;
-    snprintf(out, capacity, "%u.%u.%u.%u",
-             (unsigned)((ip >> 24) & 255u), (unsigned)((ip >> 16) & 255u),
-             (unsigned)((ip >> 8) & 255u), (unsigned)(ip & 255u));
 }
 
 static void arp_cache_store(uint32_t ip, const uint8_t mac[6])
@@ -590,7 +585,11 @@ static int tcp_send_segment(uint8_t flags, const void *data, uint16_t length,
     write_be32(segment + 8u, acknowledgement);
     segment[12] = 0x50u;
     segment[13] = flags;
-    write_be16(segment + 14u, 8192u);
+    {
+        uint32_t receive_window = NET_TCP_DATA_MAX - tcp_client.data_length;
+        if (receive_window > 65535u) receive_window = 65535u;
+        write_be16(segment + 14u, (uint16_t)receive_window);
+    }
     if (length && data) memcpy(segment + 20u, data, length);
     write_be16(segment + 16u,
                transport_checksum(net_ip, tcp_client.remote_ip, IP_PROTO_TCP, segment, total));
@@ -602,6 +601,17 @@ static void tcp_send_ack(void)
     (void)tcp_send_segment(0x10u, NULL, 0u, tcp_client.snd_nxt, tcp_client.rcv_nxt);
 }
 
+static void tcp_ring_write(const uint8_t *source, uint32_t length)
+{
+    uint32_t tail = (tcp_client.data_head + tcp_client.data_length) % NET_TCP_DATA_MAX;
+    uint32_t first = NET_TCP_DATA_MAX - tail;
+    if (first > length) first = length;
+    memcpy(tcp_client.data + tail, source, first);
+    if (length > first)
+        memcpy(tcp_client.data, source + first, length - first);
+    tcp_client.data_length += length;
+}
+
 static void net_handle_tcp(uint32_t source_ip, const uint8_t *segment, uint16_t length)
 {
     uint16_t source_port, destination_port;
@@ -611,6 +621,8 @@ static void net_handle_tcp(uint32_t source_ip, const uint8_t *segment, uint16_t 
     const uint8_t *data;
 
     if (length < 20u || tcp_client.state == TCP_CLOSED || source_ip != tcp_client.remote_ip)
+        return;
+    if (transport_checksum(source_ip, net_ip, IP_PROTO_TCP, segment, length) != 0u)
         return;
     source_port = read_be16(segment);
     destination_port = read_be16(segment + 2u);
@@ -624,11 +636,31 @@ static void net_handle_tcp(uint32_t source_ip, const uint8_t *segment, uint16_t 
     data = segment + header_length;
     data_length = (uint16_t)(length - header_length);
 
-    if (flags & 0x04u) { tcp_client.error = 1u; tcp_client.state = TCP_FAILED; tcp_client.complete = 1u; return; }
+    if (flags & 0x04u) {
+        tcp_client.error = 1u;
+        tcp_client.state = TCP_FAILED;
+        return;
+    }
     if (tcp_client.state == TCP_SYN_SENT) {
         if ((flags & 0x12u) == 0x12u && acknowledgement == tcp_client.snd_nxt) {
             tcp_client.rcv_nxt = sequence + 1u;
             tcp_client.snd_una = acknowledgement;
+            tcp_client.remote_mss = 536u;
+            for (uint32_t option = 20u; option < header_length;) {
+                uint8_t kind = segment[option];
+                uint8_t option_length;
+                if (kind == 0u) break;
+                if (kind == 1u) { ++option; continue; }
+                if (option + 1u >= header_length) break;
+                option_length = segment[option + 1u];
+                if (option_length < 2u || option + option_length > header_length) break;
+                if (kind == 2u && option_length == 4u) {
+                    uint16_t mss = read_be16(segment + option + 2u);
+                    if (mss >= 536u && mss < 1461u)
+                        tcp_client.remote_mss = mss;
+                }
+                option += option_length;
+            }
             tcp_client.state = TCP_ESTABLISHED;
             tcp_client.last_activity = net_ticks;
             tcp_send_ack();
@@ -638,36 +670,33 @@ static void net_handle_tcp(uint32_t source_ip, const uint8_t *segment, uint16_t 
     if (tcp_client.state != TCP_ESTABLISHED && tcp_client.state != TCP_CLOSING)
         return;
 
-    if ((flags & 0x10u) && (int32_t)(acknowledgement - tcp_client.snd_una) > 0)
+    if ((flags & 0x10u) &&
+        (int32_t)(acknowledgement - tcp_client.snd_una) > 0 &&
+        (int32_t)(tcp_client.snd_nxt - acknowledgement) >= 0)
         tcp_client.snd_una = acknowledgement;
 
     if (data_length) {
-        if (sequence == tcp_client.rcv_nxt &&
-            tcp_client.data_length < NET_TCP_DATA_MAX) {
+        if (sequence == tcp_client.rcv_nxt) {
             uint32_t available = NET_TCP_DATA_MAX - tcp_client.data_length;
             uint32_t copy = data_length < available ? data_length : available;
-            memcpy(tcp_client.data + tcp_client.data_length, data, copy);
-            tcp_client.data_length += copy;
-            tcp_client.rcv_nxt += copy;
-            tcp_client.last_activity = net_ticks;
+            if (copy) {
+                tcp_ring_write(data, copy);
+                tcp_client.rcv_nxt += copy;
+                tcp_client.last_activity = net_ticks;
+            }
         }
+        /* ACK only contiguous bytes actually accepted into the stream buffer.
+           A full buffer or out-of-order segment is naturally retransmitted. */
         tcp_send_ack();
-        if (tcp_client.data_length >= NET_TCP_DATA_MAX) {
-            tcp_client.complete = 1u;
-            tcp_client.state = TCP_CLOSING;
-        }
     }
 
     if (flags & 0x01u) {
-        if (sequence + data_length == tcp_client.rcv_nxt)
+        if (sequence + data_length == tcp_client.rcv_nxt) {
             ++tcp_client.rcv_nxt;
-        tcp_send_ack();
-        if (tcp_client.state == TCP_ESTABLISHED) {
-            tcp_send_segment(0x11u, NULL, 0u, tcp_client.snd_nxt, tcp_client.rcv_nxt);
-            ++tcp_client.snd_nxt;
+            tcp_client.peer_closed = 1u;
+            tcp_client.state = TCP_CLOSING;
         }
-        tcp_client.complete = 1u;
-        tcp_client.state = TCP_CLOSING;
+        tcp_send_ack();
         tcp_client.last_activity = net_ticks;
     }
 }
@@ -788,14 +817,6 @@ void net_service(void *arg)
         while ((received = rtl8139_receive(net_frame, sizeof(net_frame))) > 0)
             net_process_frame(net_frame, (uint16_t)received);
         dhcp_tick();
-        if (tcp_client.state == TCP_ESTABLISHED && !tcp_client.complete &&
-            tcp_client.data_length &&
-            (uint32_t)(net_ticks - tcp_client.last_activity) > 180u) {
-            tcp_client.complete = 1u;
-            tcp_client.state = TCP_CLOSING;
-            tcp_send_segment(0x11u, NULL, 0u, tcp_client.snd_nxt, tcp_client.rcv_nxt);
-            ++tcp_client.snd_nxt;
-        }
         task_sleep(1u);
     }
 }
@@ -892,6 +913,157 @@ int net_ping(const char *ipv4, uint32_t timeout_ms, uint32_t *rtt_ms)
     return 0;
 }
 
+int net_tcp_connect(const char *host, uint16_t port)
+{
+    uint32_t remote_ip, start;
+    int result;
+
+    if (!host || !*host || !port || !net_started || !net_service_running || !net_is_ready())
+        return -1;
+    if (tcp_client.state != TCP_CLOSED && tcp_client.state != TCP_FAILED)
+        return -1;
+    if (ipv4_parse(host, &remote_ip) != 0 && dns_query_name(host, &remote_ip) != 0)
+        return -2;
+
+    memset(&tcp_client, 0, sizeof(tcp_client));
+    tcp_client.remote_ip = remote_ip;
+    tcp_client.remote_port = port;
+    tcp_client.local_port = net_ephemeral++;
+    if (net_ephemeral < NET_TCP_LOCAL_BASE) net_ephemeral = NET_TCP_LOCAL_BASE;
+    /* This is a transport sequence number, not a cryptographic entropy source. */
+    tcp_client.iss = (net_ticks * 7919u) ^ 0x4950534Fu;
+    tcp_client.snd_nxt = tcp_client.iss;
+    tcp_client.snd_una = tcp_client.iss;
+    tcp_client.remote_mss = 536u;
+    tcp_client.state = TCP_SYN_SENT;
+    tcp_client.last_activity = net_ticks;
+
+    /* Every retransmitted SYN must keep the original sequence number. */
+    ++tcp_client.snd_nxt;
+    for (uint32_t attempt = 0; attempt < 3u; ++attempt) {
+        result = tcp_send_segment(0x02u, NULL, 0u, tcp_client.iss, 0u);
+        if (result != 0) {
+            tcp_client.state = TCP_CLOSED;
+            return -3;
+        }
+        start = net_ticks;
+        while (tcp_client.state == TCP_SYN_SENT &&
+               (uint32_t)(net_ticks - start) < 150u)
+            task_sleep(1u);
+        if (tcp_client.state == TCP_ESTABLISHED)
+            return 0;
+        if (tcp_client.error)
+            break;
+    }
+    tcp_client.state = TCP_CLOSED;
+    return -4;
+}
+
+int net_tcp_write(const void *data, uint32_t length)
+{
+    const uint8_t *bytes = (const uint8_t *)data;
+    uint32_t offset = 0;
+
+    if ((!data && length) || tcp_client.state != TCP_ESTABLISHED || tcp_client.peer_closed)
+        return -1;
+    while (offset < length) {
+        uint32_t maximum = tcp_client.remote_mss ? tcp_client.remote_mss : 536u;
+        uint16_t chunk = (uint16_t)((length - offset) > maximum ? maximum : (length - offset));
+        uint32_t sequence = tcp_client.snd_nxt;
+        uint32_t acknowledged_bytes = 0u;
+        int acknowledged = 0;
+        uint32_t target_sequence = sequence + chunk;
+
+        tcp_client.snd_nxt = target_sequence;
+        for (uint32_t attempt = 0; attempt < 4u; ++attempt) {
+            uint32_t start;
+            uint32_t pending = chunk - acknowledged_bytes;
+            if (pending && tcp_send_segment(0x18u, bytes + offset + acknowledged_bytes,
+                    (uint16_t)pending, sequence + acknowledged_bytes,
+                    tcp_client.rcv_nxt) != 0) {
+                tcp_client.error = 1u;
+                tcp_client.state = TCP_FAILED;
+                return -2;
+            }
+            start = net_ticks;
+            while ((int32_t)(tcp_client.snd_una - target_sequence) < 0 &&
+                   tcp_client.state == TCP_ESTABLISHED &&
+                   (uint32_t)(net_ticks - start) < 100u)
+                task_sleep(1u);
+            if ((int32_t)(tcp_client.snd_una - target_sequence) >= 0) {
+                acknowledged = 1;
+                break;
+            }
+            if ((int32_t)(tcp_client.snd_una - sequence) > 0) {
+                acknowledged_bytes = (uint32_t)(tcp_client.snd_una - sequence);
+                if (acknowledged_bytes > chunk) acknowledged_bytes = chunk;
+            }
+        }
+        if (!acknowledged) {
+            tcp_client.error = 1u;
+            tcp_client.state = TCP_FAILED;
+            return -3;
+        }
+        offset += chunk;
+    }
+    return (int)offset;
+}
+
+int net_tcp_read(void *data, uint32_t capacity, uint32_t timeout_ms)
+{
+    uint32_t start, timeout_ticks;
+    uint8_t *destination = (uint8_t *)data;
+    uint32_t amount, first;
+
+    if (!data || !capacity)
+        return -1;
+    if (tcp_client.state != TCP_ESTABLISHED && tcp_client.state != TCP_CLOSING &&
+        !(tcp_client.state == TCP_FAILED && tcp_client.data_length))
+        return -1;
+    timeout_ticks = timeout_ms ? ((timeout_ms + NET_TICK_MS - 1u) / NET_TICK_MS) : 0xFFFFFFFFu;
+    start = net_ticks;
+    while (!tcp_client.data_length && !tcp_client.peer_closed && !tcp_client.error) {
+        if (timeout_ticks != 0xFFFFFFFFu &&
+            (uint32_t)(net_ticks - start) >= timeout_ticks)
+            return -2;
+        task_sleep(1u);
+    }
+    if (tcp_client.error && !tcp_client.data_length)
+        return -1;
+    if (!tcp_client.data_length && tcp_client.peer_closed)
+        return 0;
+
+    amount = tcp_client.data_length < capacity ? tcp_client.data_length : capacity;
+    first = NET_TCP_DATA_MAX - tcp_client.data_head;
+    if (first > amount) first = amount;
+    memcpy(destination, tcp_client.data + tcp_client.data_head, first);
+    if (amount > first)
+        memcpy(destination + first, tcp_client.data, amount - first);
+    tcp_client.data_head = (tcp_client.data_head + amount) % NET_TCP_DATA_MAX;
+    tcp_client.data_length -= amount;
+    tcp_send_ack(); /* Advertise the newly available receive-window space. */
+    return (int)amount;
+}
+
+void net_tcp_close(void)
+{
+    if ((tcp_client.state == TCP_ESTABLISHED || tcp_client.state == TCP_CLOSING) &&
+        !tcp_client.local_closed) {
+        uint32_t sequence = tcp_client.snd_nxt;
+        uint32_t start;
+        if (tcp_send_segment(0x11u, NULL, 0u, sequence, tcp_client.rcv_nxt) == 0) {
+            ++tcp_client.snd_nxt;
+            tcp_client.local_closed = 1u;
+            start = net_ticks;
+            while ((int32_t)(tcp_client.snd_una - tcp_client.snd_nxt) < 0 &&
+                   (uint32_t)(net_ticks - start) < 50u)
+                task_sleep(1u);
+        }
+    }
+    tcp_client.state = TCP_CLOSED;
+    tcp_client.peer_closed = 1u;
+}
+
 static int url_parse(const char *url, char *host, uint32_t host_capacity,
                      char *path, uint32_t path_capacity, uint16_t *port)
 {
@@ -938,10 +1110,8 @@ int net_http_get(const char *url, char *response, uint32_t capacity, uint32_t *r
     char path[512];
     char request[1024];
     uint16_t port;
-    uint32_t remote_ip, start;
-    int result;
-    int request_length;
-    uint32_t copied;
+    uint32_t used = 0;
+    int result, request_length, timed_out = 0;
 
     if (response_size) *response_size = 0;
     if (!response || capacity < 2u) return -1;
@@ -952,73 +1122,44 @@ int net_http_get(const char *url, char *response, uint32_t capacity, uint32_t *r
     result = url_parse(url, host, sizeof(host), path, sizeof(path), &port);
     if (result != 0) return result;
 
-    if (ipv4_parse(host, &remote_ip) != 0) {
-        if (dns_query_name(host, &remote_ip) != 0) return -4;
-    }
-
-    memset(&tcp_client, 0, sizeof(tcp_client));
-    tcp_client.remote_ip = remote_ip;
-    tcp_client.remote_port = port;
-    tcp_client.local_port = net_ephemeral++;
-    if (net_ephemeral < NET_TCP_LOCAL_BASE) net_ephemeral = NET_TCP_LOCAL_BASE;
-    tcp_client.iss = (net_ticks * 7919u) ^ 0x4950534Fu;
-    tcp_client.snd_nxt = tcp_client.iss;
-    tcp_client.snd_una = tcp_client.iss;
-    tcp_client.state = TCP_SYN_SENT;
-    tcp_client.last_activity = net_ticks;
-
-    /* net_frame is owned by the polling RX task; TCP builds its own packet. */
-    for (uint32_t attempt = 0; attempt < 3u; ++attempt) {
-        result = tcp_send_segment(0x02u, NULL, 0u, tcp_client.snd_nxt, 0u);
-        if (result != 0) {
-            tcp_client.state = TCP_CLOSED;
-            return result == -2 ? -5 : (result == -3 ? -11 : -9);
-        }
-        if (attempt == 0u)
-            ++tcp_client.snd_nxt;
-        start = net_ticks;
-        while (tcp_client.state == TCP_SYN_SENT &&
-               (uint32_t)(net_ticks - start) < 150u)
-            task_sleep(1u);
-        if (tcp_client.state == TCP_ESTABLISHED)
-            break;
-    }
-    if (tcp_client.state != TCP_ESTABLISHED) {
-        tcp_client.state = TCP_CLOSED;
-        return -6;
-    }
+    result = net_tcp_connect(host, port);
+    if (result != 0)
+        return result == -2 ? -4 : (result == -4 ? -6 : -9);
 
     request_length = snprintf(request, sizeof(request),
         "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: IPSOSBrowser/0.1\r\n"
-        "Accept: text/html,text/plain,*/*\r\nAccept-Encoding: identity\r\n"
-        "Connection: close\r\n\r\n", path, host);
+        "Accept: text/html,text/plain,image/png,image/jpeg,*/*\r\n"
+        "Accept-Encoding: identity\r\nConnection: close\r\n\r\n", path, host);
     if (request_length <= 0 || (uint32_t)request_length >= sizeof(request) || request_length > 1460) {
-        tcp_client.state = TCP_CLOSED;
+        net_tcp_close();
         return -7;
     }
-    result = tcp_send_segment(0x18u, request, (uint16_t)request_length,
-                              tcp_client.snd_nxt, tcp_client.rcv_nxt);
-    if (result != 0) {
-        tcp_client.state = TCP_CLOSED;
-        return result == -2 ? -5 : (result == -3 ? -11 : -9);
+    result = net_tcp_write(request, (uint32_t)request_length);
+    if (result != request_length) {
+        net_tcp_close();
+        return -9;
     }
-    tcp_client.snd_nxt += (uint32_t)request_length;
-    tcp_client.last_activity = net_ticks;
 
-    start = net_ticks;
-    while (!tcp_client.complete && tcp_client.state != TCP_FAILED &&
-           (uint32_t)(net_ticks - start) < 1000u)
-        task_sleep(1u);
-    if (tcp_client.state == TCP_FAILED || !tcp_client.data_length) {
-        tcp_client.state = TCP_CLOSED;
+    while (used < capacity - 1u) {
+        result = net_tcp_read(response + used, capacity - 1u - used, 10000u);
+        if (result > 0) {
+            used += (uint32_t)result;
+            continue;
+        }
+        if (result == 0)
+            break;
+        if (result == -2) {
+            timed_out = 1;
+            break;
+        }
+        net_tcp_close();
+        response[0] = '\0';
         return -8;
     }
-
-    copied = tcp_client.data_length;
-    if (copied >= capacity) copied = capacity - 1u;
-    memcpy(response, tcp_client.data, copied);
-    response[copied] = '\0';
-    if (response_size) *response_size = copied;
-    tcp_client.state = TCP_CLOSED;
+    response[used] = '\0';
+    if (response_size) *response_size = used;
+    net_tcp_close();
+    if (!used || timed_out)
+        return -8;
     return 0;
 }

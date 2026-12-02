@@ -37,8 +37,11 @@ MAX_PATH_BYTES = 4096
 SKIP_DIRS = legacy.SKIP_DIRS | {".fat32-sync-backups"}
 SKIP_SUFFIXES = legacy.SKIP_SUFFIXES | {".legacy"}
 SKIP_NAMES = legacy.SKIP_NAMES
+TLS_GUEST_ARCHIVES = {"libmbedtls.a", "libmbedx509.a", "libmbedcrypto.a"}
 SYSTEM_ROOT_DIRS = {"/apps", "/programs", "/sys", "/usr"}
 PROJECT_PREFIX = "/src/IPSOS"
+# The full Mbed TLS / TF-PSA source checkout is host-only. The guest receives
+# staged headers and prebuilt i386 archives under external/include and external/lib.
 
 
 def _u16(buf: bytes | bytearray, off: int) -> int:
@@ -58,12 +61,24 @@ def _p32(buf: bytearray, off: int, value: int) -> None:
 
 
 def should_skip(rel: Path) -> bool:
-    if any(part in SKIP_DIRS for part in rel.parts):
+    parts = rel.parts
+    # Keep only the three prebuilt TLS archives needed by guest TCC. Other
+    # static archives and all build artifacts remain host-only.
+    if parts[:3] == ("external", "lib", "i386") and rel.name in TLS_GUEST_ARCHIVES:
+        return False
+    # The complete Mbed TLS/TF-PSA source checkout is host-only. The guest
+    # needs only external/include (staged public headers) and external/lib/i386.
+    if parts[:3] == ("external", "src", "mbedtls"):
+        return True
+    if any(part in SKIP_DIRS for part in parts):
         return True
     if rel.name in SKIP_NAMES:
         return True
     if rel.suffix.lower() in SKIP_SUFFIXES:
-        return True
+        # Static archives are normally host build artifacts, but these exact
+        # i386 Mbed TLS libraries are inputs to the guest TCC app linker.
+        if not (parts[:3] == ("external", "lib", "i386") and rel.suffix.lower() == ".a"):
+            return True
     return False
 
 

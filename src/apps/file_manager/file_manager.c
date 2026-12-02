@@ -195,6 +195,31 @@ static void fm_go_parent(void)
     fm_refresh();
 }
 
+static int fm_has_extension(const char *name, const char *extension)
+{
+    size_t name_length, extension_length;
+    if (!name || !extension) return 0;
+    name_length = strlen(name);
+    extension_length = strlen(extension);
+    if (name_length <= extension_length) return 0;
+    name += name_length - extension_length;
+    while (*extension) {
+        char a = *name++;
+        char b = *extension++;
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+static int fm_is_image_file(const char *name)
+{
+    return fm_has_extension(name, ".png") ||
+           fm_has_extension(name, ".jpg") ||
+           fm_has_extension(name, ".jpeg");
+}
+
 static void fm_open_selected(void)
 {
     char target[FM_PATH_SIZE];
@@ -210,6 +235,11 @@ static void fm_open_selected(void)
     if (entry->type == TYPE_DIR) {
         strcpy(fm_path, target);
         fm_refresh();
+    } else if (fm_is_image_file(entry->name)) {
+        int result = exec_elf("/usr/bin/imgview", target);
+        if (result == 0) strcpy(fm_status, "Image viewer finished");
+        else strcpy(fm_status, "Cannot open image (build imgview first)");
+        fm_invalidate();
     } else {
         uint8_t magic[4];
         int fd = open(target, O_RDONLY);

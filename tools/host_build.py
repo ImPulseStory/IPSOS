@@ -24,6 +24,20 @@ KERNEL_LOAD_BASE = 0x00010000
 KERNEL_PAYLOAD_BASE = KERNEL_LOAD_BASE + 0x100
 IMAGE_BYTES = 64 * 1024 * 1024
 
+TLS_INCLUDE_FLAGS = [
+    "-I./external/config",
+    "-I./external/include",
+    "-I./external/include/builtin",
+]
+TLS_LINK_FLAGS = ["-L./external/lib/i386", "-lmbedtls", "-lmbedx509", "-lmbedcrypto"]
+TLS_ARCHIVES = [ROOT / "external" / "lib" / "i386" / name for name in
+                ("libmbedtls.a", "libmbedx509.a", "libmbedcrypto.a")]
+
+def require_tls_archives() -> None:
+    missing = [str(path.relative_to(ROOT)) for path in TLS_ARCHIVES if not path.is_file()]
+    if missing:
+        raise RuntimeError("Mbed TLS i386 archives are missing; run 'make tls-lib': " + ", ".join(missing))
+
 COMMON = [
     "-m32", "-std=gnu99", "-g", "-ffreestanding", "-nostdlib",
     "-nostartfiles", "-nodefaultlibs", "-fno-stack-protector",
@@ -201,6 +215,146 @@ def build(cc: str, ld: str, objcopy: str, nasm: str) -> None:
     print(f"HOST BUILD OK: kernel.bin={size} bytes, ELF32/i386")
 
 
+def validate_browser_elf(path: Path) -> None:
+    data = path.read_bytes()
+    if len(data) < 52 or data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
+        raise RuntimeError("application output is not a little-endian ELF32 image")
+    e_type, machine = struct.unpack_from("<HH", data, 16)
+    entry = struct.unpack_from("<I", data, 24)[0]
+    phoff = struct.unpack_from("<I", data, 28)[0]
+    phentsize, phnum = struct.unpack_from("<HH", data, 42)
+    if e_type != 2 or machine != 3 or phentsize != 32 or not phnum or phnum > 64:
+        raise RuntimeError("application output is not a supported ELF32/i386 executable")
+    if phoff + phentsize * phnum > len(data):
+        raise RuntimeError("application program-header table is out of file")
+    entry_ok = False
+    load_count = 0
+    for i in range(phnum):
+        p_type, p_offset, vaddr, paddr, filesz, memsz, flags, _align = struct.unpack_from(
+            "<IIIIIIII", data, phoff + i * phentsize
+        )
+        if p_type != 1:
+            continue
+        load_count += 1
+        if (filesz > memsz or p_offset + filesz > len(data) or
+                vaddr < 0x00C00000 or vaddr + memsz > 0x00F00000 or paddr != vaddr):
+            raise RuntimeError(f"application PT_LOAD[{i}] is outside exec_elf's load window")
+        if (flags & 1) and vaddr <= entry < vaddr + memsz:
+            entry_ok = True
+    if not load_count or not entry_ok:
+        raise RuntimeError("application ELF entry is not inside an executable load segment")
+    # exec.c reads one bounded 1 MiB ELF file buffer; loaded segments must
+    # still fit the independent 0x00C00000..0x00F00000 execution window.
+    if len(data) > 1024 * 1024:
+        raise RuntimeError(f"application ELF is too large for exec_elf: {len(data)} > {1024 * 1024}")
+    print(f"ELF32 APP OK: entry=0x{entry:08x}, file={len(data)} bytes")
+
+
+def build_browser(cc: str) -> None:
+    if not (BIN / "kernel.elf").is_file():
+        raise RuntimeError("kernel.elf is missing; run 'make build' first")
+    browser_dir = ROOT / "build" / "browser"
+    browser_dir.mkdir(parents=True, exist_ok=True)
+    require_tls_archives()
+    sources = [
+        "src/apps/browser/browser_app.c",
+        "src/apps/browser/browser_engine.c",
+        "src/apps/browser/browser_js.c",
+        "src/apps/net/http_client.c",
+        "src/apps/net/tls_client.c",
+    ]
+    flags = [
+        "-m32", "-Os", "-std=gnu99", "-ffreestanding", "-nostdlib",
+        "-nostartfiles", "-nodefaultlibs", "-fno-stack-protector",
+        "-fno-pic", "-fno-pie", "-fno-builtin", "-fno-asynchronous-unwind-tables",
+        "-fno-unwind-tables", "-nostdinc",
+        "-DIPSOS_SELFHOST", "-I./src", "-I./src/include",
+        "-I./src/tcc/tinycc/include", "-I./src/tcc/tinycc",
+        *TLS_INCLUDE_FLAGS,
+        "-Wall", "-Wextra", "-Werror",
+    ]
+    objects: list[Path] = []
+    print(f"BROWSER BUILD: {len(sources)} standalone C sources")
+    for i, src in enumerate(sources):
+        obj = browser_dir / f"{i:02d}.o"
+        run([cc, *flags, "-c", src, "-o", str(obj.relative_to(ROOT))])
+        objects.append(obj)
+    output = BIN / "browser.elf"
+    run([cc, "-m32", "-nostdlib", "-nostartfiles", "-nodefaultlibs",
+         "-Wl,--build-id=none", "-Wl,-T,browser.ld",
+         "-Wl,--just-symbols=bin/kernel.elf",
+         *[str(obj.relative_to(ROOT)) for obj in objects], "-Wl,--start-group",
+         *TLS_LINK_FLAGS, "-Wl,--end-group", "-lgcc", "-o",
+         str(output.relative_to(ROOT))])
+    validate_browser_elf(output)
+
+
+def build_get(cc: str) -> None:
+    if not (BIN / "kernel.elf").is_file():
+        raise RuntimeError("kernel.elf is missing; run 'make build' first")
+    get_dir = ROOT / "build" / "get"
+    get_dir.mkdir(parents=True, exist_ok=True)
+    require_tls_archives()
+    sources = ["src/apps/get/get_app.c", "src/apps/get/http_response.c",
+               "src/apps/net/http_client.c", "src/apps/net/tls_client.c"]
+    flags = [
+        "-m32", "-Os", "-std=gnu99", "-ffreestanding", "-nostdlib",
+        "-nostartfiles", "-nodefaultlibs", "-fno-stack-protector",
+        "-fno-pic", "-fno-pie", "-fno-builtin", "-fno-asynchronous-unwind-tables",
+        "-fno-unwind-tables", "-nostdinc", "-DIPSOS_SELFHOST",
+        "-I./src", "-I./src/include", "-I./src/tcc/tinycc/include",
+        "-I./src/tcc/tinycc", *TLS_INCLUDE_FLAGS,
+        "-Wall", "-Wextra", "-Werror",
+    ]
+    objects: list[Path] = []
+    print(f"GET BUILD: {len(sources)} standalone C sources")
+    for i, src in enumerate(sources):
+        obj = get_dir / f"{i:02d}.o"
+        run([cc, *flags, "-c", src, "-o", str(obj.relative_to(ROOT))])
+        objects.append(obj)
+    output = BIN / "get.elf"
+    run([cc, "-m32", "-nostdlib", "-nostartfiles", "-nodefaultlibs",
+         "-Wl,--build-id=none", "-Wl,-T,get.ld",
+         "-Wl,--just-symbols=bin/kernel.elf",
+         *[str(obj.relative_to(ROOT)) for obj in objects], "-Wl,--start-group",
+         *TLS_LINK_FLAGS, "-Wl,--end-group", "-lgcc", "-o",
+         str(output.relative_to(ROOT))])
+    validate_browser_elf(output)
+
+
+def build_imgview(cc: str) -> None:
+    if not (BIN / "kernel.elf").is_file():
+        raise RuntimeError("kernel.elf is missing; run 'make build' first")
+    app_dir = ROOT / "build" / "imgview"
+    app_dir.mkdir(parents=True, exist_ok=True)
+    sources = [
+        "src/apps/imgview/imgview.c",
+        "src/apps/imgview/stb_image_impl.c",
+    ]
+    flags = [
+        "-m32", "-Os", "-std=gnu99", "-ffreestanding", "-nostdlib",
+        "-nostartfiles", "-nodefaultlibs", "-fno-stack-protector",
+        "-fno-pic", "-fno-pie", "-fno-builtin", "-fno-asynchronous-unwind-tables",
+        "-fno-unwind-tables", "-nostdinc", "-DIPSOS_SELFHOST",
+        "-I./src", "-I./src/include", "-I./src/tcc/tinycc/include",
+        "-I./src/tcc/tinycc", "-I./external/src/stb",
+        "-Wall", "-Wextra", "-Werror",
+    ]
+    objects: list[Path] = []
+    print(f"IMGVIEW BUILD: {len(sources)} standalone C sources (PNG/JPEG)")
+    for i, src in enumerate(sources):
+        obj = app_dir / f"{i:02d}.o"
+        run([cc, *flags, "-c", src, "-o", str(obj.relative_to(ROOT))])
+        objects.append(obj)
+    output = BIN / "imgview.elf"
+    run([cc, "-m32", "-nostdlib", "-nostartfiles", "-nodefaultlibs",
+         "-Wl,--build-id=none", "-Wl,-T,browser.ld",
+         "-Wl,--just-symbols=bin/kernel.elf",
+         *[str(obj.relative_to(ROOT)) for obj in objects], "-lgcc", "-o",
+         str(output.relative_to(ROOT))])
+    validate_browser_elf(output)
+
+
 def stage_image(image_path: Path, force_kernel: bool = False) -> None:
     boot = BIN / "boot.bin"
     kernel = BIN / "kernel.bin"
@@ -256,6 +410,12 @@ def main() -> int:
     b.add_argument("--ld", default=os.environ.get("LD", "i686-elf-ld"))
     b.add_argument("--objcopy", default=os.environ.get("OBJCOPY", "i686-elf-objcopy"))
     b.add_argument("--nasm", default=os.environ.get("NASM", "nasm"))
+    app = sub.add_parser("browser")
+    app.add_argument("--cc", default=os.environ.get("CC", "i686-elf-gcc"))
+    get_app = sub.add_parser("get")
+    get_app.add_argument("--cc", default=os.environ.get("CC", "i686-elf-gcc"))
+    imgview_app = sub.add_parser("imgview")
+    imgview_app.add_argument("--cc", default=os.environ.get("CC", "i686-elf-gcc"))
     s = sub.add_parser("stage-image")
     s.add_argument("--image", default="ipsos.img")
     s.add_argument("--force-kernel", action="store_true", help="replace the active kernel slot")
@@ -263,6 +423,12 @@ def main() -> int:
     try:
         if args.command == "build":
             build(args.cc, args.ld, args.objcopy, args.nasm)
+        elif args.command == "browser":
+            build_browser(args.cc)
+        elif args.command == "get":
+            build_get(args.cc)
+        elif args.command == "imgview":
+            build_imgview(args.cc)
         else:
             stage_image((ROOT / args.image).resolve(), force_kernel=args.force_kernel)
     except (OSError, subprocess.CalledProcessError, RuntimeError) as exc:

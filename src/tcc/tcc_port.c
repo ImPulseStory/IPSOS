@@ -18,7 +18,9 @@
 #include "../api/api.h"
 #include "../apps/terminal/terminal.h"
 #include "../include/task.h"
+#include "../include/cpu.h"
 #include "../include/task_internal.h"
+#include "../include/net.h"
 #include <stdint.h>
 
 extern int errno;
@@ -333,12 +335,15 @@ static void tcc_register_symbols(TCCState *state)
     TCC_SYMBOL(window_set_size);
     TCC_SYMBOL(window_get_client_size);
     TCC_SYMBOL(window_set_render_callback);
+    TCC_SYMBOL(window_set_input_callbacks);
     TCC_SYMBOL(window_set_gl_render_callback);
     TCC_SYMBOL(window_invalidate);
     TCC_SYMBOL(window_draw_clear);
     TCC_SYMBOL(window_draw_pixel);
+    TCC_SYMBOL(window_draw_char);
     TCC_SYMBOL(window_draw_line);
     TCC_SYMBOL(window_draw_rect);
+    TCC_SYMBOL(window_draw_image);
     TCC_SYMBOL(window_draw_rect_outline);
     TCC_SYMBOL(window_draw_circle);
     TCC_SYMBOL(window_draw_text);
@@ -579,6 +584,15 @@ static void tcc_register_symbols(TCCState *state)
     TCC_SYMBOL(__fixxfdi);
     TCC_SYMBOL(alloca);
     TCC_SYMBOL(update_terminal);
+    TCC_SYMBOL(net_http_get);
+    TCC_SYMBOL(net_tcp_connect);
+    TCC_SYMBOL(net_tcp_write);
+    TCC_SYMBOL(net_tcp_read);
+    TCC_SYMBOL(net_tcp_close);
+    TCC_SYMBOL(cpu_rdrand32);
+    TCC_SYMBOL(task_uptime_ms);
+    TCC_SYMBOL(net_is_ready);
+    TCC_SYMBOL(net_get_ipv4);
     TCC_SYMBOL(task_create);
     TCC_SYMBOL(task_yield);
     TCC_SYMBOL(task_sleep);
@@ -599,7 +613,7 @@ static void tcc_register_symbols(TCCState *state)
 #define TCC_COMMAND_MAX_FILES 16
 
 typedef struct {
-    char storage[256];
+    char storage[2048];
     char *tokens[TCC_COMMAND_MAX_TOKENS];
     char source_paths[TCC_COMMAND_MAX_FILES][256];
     char include_paths[TCC_COMMAND_MAX_FILES][256];

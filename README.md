@@ -38,3 +38,18 @@ make sync-check
 - [Window API](API_WINDOWS.md)
 
 Старые заметки о переходах IPSFS и ранних исправлениях сохранены как история разработки; они не описывают текущий формат диска.
+
+## Optional userland packages and HTTPS roadmap
+
+The in-guest `make setup` command prepares system directories, builds the
+currently available `browser`, `get`, and `imgview` apps, and writes
+`/etc/ipsos/packages.conf`. Use `make apps` to rebuild those app binaries and
+`make list` to see which packages are available or still planned. The existing
+`make install` command remains the kernel-to-boot-slot installer.
+
+The PNG/JPEG viewer is implemented as a standalone app. HTTPS/TLS, dependency
+handling, security prerequisites and the package layout are tracked in
+[`docs/TLS_IMAGE_VIEWER_INSTALLER.md`](docs/TLS_IMAGE_VIEWER_INSTALLER.md).
+Optional upstream source downloads are separate from the kernel build; run
+`make fetch-deps` on a host with network access. See
+[`external/README.md`](external/README.md).

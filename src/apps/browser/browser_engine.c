@@ -31,9 +31,15 @@ struct CssStyle {
     uint8_t flags;
     uint8_t set_flags;
     uint8_t decoration_set;
+    uint8_t transform_set;
+    uint8_t transform;
     uint8_t align;
     uint8_t margin_top;
     uint8_t margin_bottom;
+    uint8_t text_indent;
+    uint8_t text_indent_set;
+    uint8_t list_style_type;
+    uint8_t list_style_set;
 };
 
 struct CssRule {
@@ -259,6 +265,32 @@ static uint8_t parse_spacing(const char *value)
     return (uint8_t)(v > 4u ? 4u : v);
 }
 
+static uint8_t parse_text_indent(const char *value)
+{
+    uint32_t pixels = 0;
+    while (*value && (*value < '0' || *value > '9')) ++value;
+    while (*value >= '0' && *value <= '9') {
+        pixels = pixels * 10u + (uint32_t)(*value - '0');
+        if (pixels >= 128u) { pixels = 128u; break; }
+        ++value;
+    }
+    /* The browser uses 8-pixel monospace cells, not a proportional box model. */
+    pixels = (pixels + 7u) / 8u;
+    return (uint8_t)(pixels > 16u ? 16u : pixels);
+}
+
+static uint8_t parse_list_style(const char *value)
+{
+    if (equal_ci(value, "disc")) return 1u;
+    if (equal_ci(value, "circle")) return 2u;
+    if (equal_ci(value, "square")) return 3u;
+    if (equal_ci(value, "decimal") || equal_ci(value, "decimal-leading-zero")) return 4u;
+    if (equal_ci(value, "lower-alpha") || equal_ci(value, "lower-latin")) return 5u;
+    if (equal_ci(value, "upper-alpha") || equal_ci(value, "upper-latin")) return 6u;
+    if (equal_ci(value, "none")) return 7u;
+    return 0u;
+}
+
 static void apply_property(struct CssStyle *style, const char *property, const char *value)
 {
     uint32_t color;
@@ -297,10 +329,11 @@ static void apply_property(struct CssStyle *style, const char *property, const c
         else if (equal_ci(value, "inline") || equal_ci(value, "inline-block"))
             style->flags &= (uint8_t)~STYLE_BLOCK;
     } else if (equal_ci(property, "text-transform")) {
-        style->set_flags |= STYLE_UPPER | STYLE_LOWER;
-        if (equal_ci(value, "uppercase")) style->flags = (uint8_t)((style->flags | STYLE_UPPER) & ~STYLE_LOWER);
-        else if (equal_ci(value, "lowercase")) style->flags = (uint8_t)((style->flags | STYLE_LOWER) & ~STYLE_UPPER);
-        else style->flags &= (uint8_t)~(STYLE_UPPER | STYLE_LOWER);
+        style->transform_set = 1u;
+        if (equal_ci(value, "uppercase")) style->transform = 1u;
+        else if (equal_ci(value, "lowercase")) style->transform = 2u;
+        else if (equal_ci(value, "capitalize")) style->transform = 3u;
+        else style->transform = 0u;
     } else if (equal_ci(property, "white-space")) {
         style->set_flags |= STYLE_PRESERVE;
         if (equal_ci(value, "pre") || equal_ci(value, "pre-wrap")) style->flags |= STYLE_PRESERVE;
@@ -309,12 +342,19 @@ static void apply_property(struct CssStyle *style, const char *property, const c
         style->align_set = 1u;
         if (equal_ci(value, "center")) style->align = 1u;
         else if (equal_ci(value, "right")) style->align = 2u;
+        else if (equal_ci(value, "justify")) style->align = 3u;
         else style->align = 0u;
     } else if (equal_ci(property, "margin") || equal_ci(property, "margin-top")) {
         style->margin_top = parse_spacing(value);
         if (equal_ci(property, "margin")) style->margin_bottom = style->margin_top;
     } else if (equal_ci(property, "margin-bottom")) {
         style->margin_bottom = parse_spacing(value);
+    } else if (equal_ci(property, "text-indent")) {
+        style->text_indent = parse_text_indent(value);
+        style->text_indent_set = 1u;
+    } else if (equal_ci(property, "list-style-type")) {
+        style->list_style_type = parse_list_style(value);
+        style->list_style_set = 1u;
     }
 }
 
@@ -493,6 +533,7 @@ static int attr_read(const char *attrs, const char *wanted, char *out, uint32_t 
         char key[HTML_NAME_CAP];
         uint32_t k = 0, v = 0;
         char quote = 0;
+        int matches;
         while (is_space(*p) || *p == '/') ++p;
         if (!*p) break;
         while (*p && !is_space(*p) && *p != '=' && *p != '/' && *p != '>') {
@@ -500,9 +541,10 @@ static int attr_read(const char *attrs, const char *wanted, char *out, uint32_t 
             ++p;
         }
         key[k] = '\0';
+        matches = equal_ci(key, wanted);
         while (is_space(*p)) ++p;
         if (*p != '=') {
-            if (equal_ci(key, wanted)) return 1;
+            if (matches) return 1;
             if (*p) ++p;
             continue;
         }
@@ -513,16 +555,16 @@ static int attr_read(const char *attrs, const char *wanted, char *out, uint32_t 
             if (*p == '&') {
                 uint32_t consumed = 0; char decoded;
                 if (decode_entity(p + 1u, &consumed, &decoded)) {
-                    if (out && capacity && v + 1u < capacity) out[v++] = decoded;
+                    if (matches && out && capacity && v + 1u < capacity) out[v++] = decoded;
                     p += consumed + 1u;
                     continue;
                 }
             }
-            if (out && capacity && v + 1u < capacity) out[v++] = *p;
+            if (matches && out && capacity && v + 1u < capacity) out[v++] = *p;
             ++p;
         }
         if (quote && *p == quote) ++p;
-        if (equal_ci(key, wanted)) {
+        if (matches) {
             if (out && capacity) out[v] = '\0';
             return 1;
         }
@@ -677,6 +719,7 @@ static void merge_style(struct CssStyle *dst, const struct CssStyle *src)
         dst->background_set = 1u;
     }
     if (src->align_set) { dst->align = src->align; dst->align_set = 1u; }
+    if (src->transform_set) { dst->transform = src->transform; dst->transform_set = 1u; }
     dst->flags = (uint8_t)((dst->flags & (uint8_t)~src->set_flags) | (src->flags & src->set_flags));
     if (src->decoration_set) {
         dst->flags = (uint8_t)((dst->flags & (uint8_t)~(STYLE_UNDERLINE | STYLE_STRIKE)) |
@@ -686,6 +729,14 @@ static void merge_style(struct CssStyle *dst, const struct CssStyle *src)
     dst->set_flags |= src->set_flags;
     if (src->margin_top) dst->margin_top = src->margin_top;
     if (src->margin_bottom) dst->margin_bottom = src->margin_bottom;
+    if (src->text_indent_set) {
+        dst->text_indent = src->text_indent;
+        dst->text_indent_set = 1u;
+    }
+    if (src->list_style_set) {
+        dst->list_style_type = src->list_style_type;
+        dst->list_style_set = 1u;
+    }
 }
 
 static void style_for_node(struct HtmlNode *stack, uint32_t depth, const char *inline_style)
@@ -698,6 +749,11 @@ static void style_for_node(struct HtmlNode *stack, uint32_t depth, const char *i
         style->flags = (uint8_t)(own_block | (stack[depth - 1u].style.flags &
                         (STYLE_BOLD | STYLE_UNDERLINE | STYLE_STRIKE | STYLE_UPPER | STYLE_LOWER | STYLE_PRESERVE)));
         style->align = stack[depth - 1u].style.align;
+        style->transform = stack[depth - 1u].style.transform;
+        style->text_indent = stack[depth - 1u].style.text_indent;
+        style->text_indent_set = stack[depth - 1u].style.text_indent_set;
+        style->list_style_type = stack[depth - 1u].style.list_style_type;
+        style->list_style_set = stack[depth - 1u].style.list_style_set;
     }
     for (uint32_t i = 0; i < css_rule_count; ++i)
         if (selector_match(stack, depth, css_rules[i].selector)) merge_style(style, &css_rules[i].style);
@@ -706,8 +762,26 @@ static void style_for_node(struct HtmlNode *stack, uint32_t depth, const char *i
 
 static int is_block_tag(const char *tag)
 {
-    static const char *const blocks[] = { "html", "body", "main", "article", "section", "header", "footer", "nav", "aside", "div", "p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "pre", "blockquote", "form", "table", "tr", "hr", "noscript" };
-    for (uint32_t i = 0; i < sizeof(blocks) / sizeof(blocks[0]); ++i) if (equal_ci(tag, blocks[i])) return 1;
+    static const char *const blocks[] = {
+        "html", "body", "main", "article", "section", "header", "footer",
+        "nav", "aside", "div", "p", "h1", "h2", "h3", "h4", "h5",
+        "h6", "ul", "ol", "li", "pre", "blockquote", "form", "table",
+        "tr", "hr", "noscript", "dl", "dt", "dd", "figure", "figcaption",
+        "address", "details", "summary"
+    };
+    for (uint32_t i = 0; i < sizeof(blocks) / sizeof(blocks[0]); ++i)
+        if (equal_ci(tag, blocks[i])) return 1;
+    return 0;
+}
+
+static int is_void_tag(const char *tag)
+{
+    static const char *const tags[] = {
+        "area", "base", "br", "col", "embed", "hr", "img", "input",
+        "link", "meta", "param", "source", "track", "wbr"
+    };
+    for (uint32_t i = 0; i < sizeof(tags) / sizeof(tags[0]); ++i)
+        if (equal_ci(tag, tags[i])) return 1;
     return 0;
 }
 
@@ -818,9 +892,13 @@ static void parse_tag_fields(struct HtmlNode *node, const char *tag)
     node->hidden = equal_ci(node->tag, "head") || equal_ci(node->tag, "script") ||
                    equal_ci(node->tag, "style") || equal_ci(node->tag, "title") ||
                    equal_ci(node->tag, "meta") || equal_ci(node->tag, "link") ||
-                   equal_ci(node->tag, "base");
+                   equal_ci(node->tag, "base") || attr_read(node->attrs, "hidden", 0, 0u);
     if (is_block_tag(node->tag)) node->style.flags |= STYLE_BLOCK;
 }
+
+static void doc_append_alpha_counter(BrowserDocument *doc, uint32_t value,
+                                     uint32_t color, uint32_t bg, uint8_t flags,
+                                     uint8_t align, int upper);
 
 static void parse_document(BrowserDocument *doc, const char *html)
 {
@@ -828,6 +906,7 @@ static void parse_document(BrowserDocument *doc, const char *html)
     uint32_t depth = 0, i = 0;
     uint32_t color = css_default_color, bg = BROWSER_BG_TRANSPARENT;
     uint8_t flags = 0;
+    uint8_t transform = 0;
     memset(stack, 0, sizeof(stack));
     while (html[i] && doc->length + 2u < BROWSER_ENGINE_TEXT_CAP) {
         if (depth && stack[depth].hidden && html[i] != '<') { ++i; continue; }
@@ -858,7 +937,8 @@ static void parse_document(BrowserDocument *doc, const char *html)
                     color = stack[depth].style.has_color ? stack[depth].style.color : css_default_color;
                     bg = stack[depth].style.has_background ? stack[depth].style.background : BROWSER_BG_TRANSPARENT;
                     flags = stack[depth].style.flags;
-                } else { color = css_default_color; bg = BROWSER_BG_TRANSPARENT; flags = 0; }
+                    transform = stack[depth].style.transform;
+                } else { color = css_default_color; bg = BROWSER_BG_TRANSPARENT; flags = 0; transform = 0; }
                 continue;
             }
             if (depth + 1u >= HTML_STACK_LIMIT) continue;
@@ -884,8 +964,7 @@ static void parse_document(BrowserDocument *doc, const char *html)
                               equal_ci(stack[depth].tag, "style") ||
                               equal_ci(stack[depth].tag, "title"))) {
                     skip_raw(html, &i, stack[depth].tag);
-                } else if (self || equal_ci(stack[depth].tag, "meta") ||
-                           equal_ci(stack[depth].tag, "link")) {
+                } else if (self || is_void_tag(stack[depth].tag)) {
                     /* meta/link are void tags; they must not hide following siblings. */
                     --depth;
                 }
@@ -898,12 +977,33 @@ static void parse_document(BrowserDocument *doc, const char *html)
             color = stack[depth].style.has_color ? stack[depth].style.color : css_default_color;
             bg = stack[depth].style.has_background ? stack[depth].style.background : BROWSER_BG_TRANSPARENT;
             flags = stack[depth].style.flags;
+            transform = stack[depth].style.transform;
+            if (equal_ci(stack[depth].tag, "mark") && !stack[depth].style.background_set) {
+                bg = 0xFFFF88u;
+                stack[depth].style.background = bg;
+                stack[depth].style.has_background = 1u;
+            }
             if (equal_ci(stack[depth].tag, "b") || equal_ci(stack[depth].tag, "strong") ||
                 equal_ci(stack[depth].tag, "h1") || equal_ci(stack[depth].tag, "h2") ||
-                equal_ci(stack[depth].tag, "h3") || equal_ci(stack[depth].tag, "th")) flags |= STYLE_BOLD;
+                equal_ci(stack[depth].tag, "h3") || equal_ci(stack[depth].tag, "h4") ||
+                equal_ci(stack[depth].tag, "h5") || equal_ci(stack[depth].tag, "h6") ||
+                equal_ci(stack[depth].tag, "th") || equal_ci(stack[depth].tag, "dt") ||
+                equal_ci(stack[depth].tag, "summary")) flags |= STYLE_BOLD;
             if (equal_ci(stack[depth].tag, "s") || equal_ci(stack[depth].tag, "del") ||
                 equal_ci(stack[depth].tag, "strike")) flags |= STYLE_STRIKE;
+            if (equal_ci(stack[depth].tag, "u") || equal_ci(stack[depth].tag, "ins"))
+                flags |= STYLE_UNDERLINE;
             if (equal_ci(stack[depth].tag, "pre") || equal_ci(stack[depth].tag, "textarea")) flags |= STYLE_PRESERVE;
+            if (stack[depth].style.flags & STYLE_BLOCK) {
+                uint8_t indent = stack[depth].style.text_indent;
+                if (equal_ci(stack[depth].tag, "dd") && indent < 2u) indent = 2u;
+                for (uint8_t spaces = 0; spaces < indent; ++spaces)
+                    doc_append(doc, ' ', color, bg, (uint8_t)(flags | STYLE_PRESERVE), stack[depth].style.align);
+            }
+            if (equal_ci(stack[depth].tag, "figcaption")) {
+                doc_append(doc, '-', color, bg, flags, stack[depth].style.align);
+                doc_append(doc, ' ', color, bg, flags, stack[depth].style.align);
+            }
             if (equal_ci(stack[depth].tag, "a")) {
                 if (!(stack[depth].style.set_flags & STYLE_COLOR_SET)) color = 0x68B7FFu;
                 if (!(stack[depth].style.set_flags & STYLE_UNDERLINE)) flags |= STYLE_UNDERLINE;
@@ -917,15 +1017,30 @@ static void parse_document(BrowserDocument *doc, const char *html)
                 doc_newline(doc, color);
             } else if (equal_ci(stack[depth].tag, "li")) {
                 uint32_t ld = depth;
+                uint8_t marker = 0u;
                 while (ld > 0u && !equal_ci(stack[ld - 1u].tag, "ol") && !equal_ci(stack[ld - 1u].tag, "ul")) --ld;
-                if (ld > 0u && equal_ci(stack[ld - 1u].tag, "ol")) {
-                    uint32_t v = ++stack[ld - 1u].list_counter;
-                    char digits[8]; uint32_t dn = 0;
-                    do { digits[dn++] = (char)('0' + v % 10u); v /= 10u; } while (v && dn < sizeof(digits));
-                    while (dn) doc_append(doc, digits[--dn], color, bg, flags, stack[depth].style.align);
-                    doc_append(doc, '.', color, bg, flags, stack[depth].style.align);
-                } else doc_append(doc, '*', color, bg, flags, stack[depth].style.align);
-                doc_append(doc, ' ', color, bg, flags, stack[depth].style.align);
+                if (ld > 0u) {
+                    struct HtmlNode *list = &stack[ld - 1u];
+                    marker = list->style.list_style_set ? list->style.list_style_type :
+                             (equal_ci(list->tag, "ol") ? 4u : 1u);
+                    if (marker == 4u || marker == 5u || marker == 6u) {
+                        uint32_t value = ++list->list_counter;
+                        if (marker == 5u || marker == 6u)
+                            doc_append_alpha_counter(doc, value, color, bg, flags,
+                                                     stack[depth].style.align, marker == 6u);
+                        else {
+                            char digits[10]; uint32_t dn = 0;
+                            do { digits[dn++] = (char)('0' + value % 10u); value /= 10u; }
+                            while (value && dn < sizeof(digits));
+                            while (dn) doc_append(doc, digits[--dn], color, bg, flags,
+                                                  stack[depth].style.align);
+                        }
+                        doc_append(doc, '.', color, bg, flags, stack[depth].style.align);
+                    } else if (marker == 1u) doc_append(doc, '*', color, bg, flags, stack[depth].style.align);
+                    else if (marker == 2u) doc_append(doc, 'o', color, bg, flags, stack[depth].style.align);
+                    else if (marker == 3u) doc_append(doc, '#', color, bg, flags, stack[depth].style.align);
+                }
+                if (marker != 7u) doc_append(doc, ' ', color, bg, flags, stack[depth].style.align);
             } else if (equal_ci(stack[depth].tag, "td") || equal_ci(stack[depth].tag, "th")) {
                 uint32_t rd = depth;
                 while (rd > 0u && !equal_ci(stack[rd - 1u].tag, "tr")) --rd;
@@ -966,16 +1081,14 @@ static void parse_document(BrowserDocument *doc, const char *html)
             } else if (equal_ci(stack[depth].tag, "select")) doc_append(doc, '[', color, bg, flags, stack[depth].style.align);
             else if (equal_ci(stack[depth].tag, "option")) doc_append(doc, '(', color, bg, flags, stack[depth].style.align);
 
-            if (self || equal_ci(stack[depth].tag, "br") || equal_ci(stack[depth].tag, "hr") ||
-                equal_ci(stack[depth].tag, "img") || equal_ci(stack[depth].tag, "input") ||
-                equal_ci(stack[depth].tag, "meta") || equal_ci(stack[depth].tag, "link") ||
-                equal_ci(stack[depth].tag, "base")) {
+            if (self || is_void_tag(stack[depth].tag)) {
                 if (stack[depth].style.flags & STYLE_BLOCK) doc_newline(doc, color);
                 --depth;
                 if (depth) {
                     color = stack[depth].style.has_color ? stack[depth].style.color : css_default_color;
                     bg = stack[depth].style.has_background ? stack[depth].style.background : BROWSER_BG_TRANSPARENT;
                     flags = stack[depth].style.flags;
+                    transform = stack[depth].style.transform;
                 }
             }
             continue;
@@ -983,6 +1096,14 @@ static void parse_document(BrowserDocument *doc, const char *html)
         if (html[i] == '&') {
             uint32_t consumed = 0; char decoded;
             if (decode_entity(html + i + 1u, &consumed, &decoded)) {
+                if (transform == 1u) decoded = (decoded >= 'a' && decoded <= 'z') ? (char)(decoded - 32) : decoded;
+                else if (transform == 2u) decoded = lower_ascii(decoded);
+                else if (transform == 3u && ((decoded >= 'a' && decoded <= 'z') ||
+                         (decoded >= 'A' && decoded <= 'Z')) &&
+                         (!doc->length || !((doc->text[doc->length - 1u] >= 'a' && doc->text[doc->length - 1u] <= 'z') ||
+                                            (doc->text[doc->length - 1u] >= 'A' && doc->text[doc->length - 1u] <= 'Z') ||
+                                            (doc->text[doc->length - 1u] >= '0' && doc->text[doc->length - 1u] <= '9'))))
+                    decoded = (decoded >= 'a' && decoded <= 'z') ? (char)(decoded - 32) : decoded;
                 doc_append(doc, decoded, color, bg, flags, depth ? stack[depth].style.align : 0u);
                 i += consumed + 1u;
                 continue;
@@ -990,13 +1111,33 @@ static void parse_document(BrowserDocument *doc, const char *html)
         }
         {
             char c = html[i++];
-            if (flags & STYLE_UPPER) c = (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
-            else if (flags & STYLE_LOWER) c = lower_ascii(c);
+            if (transform == 1u) c = (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
+            else if (transform == 2u) c = lower_ascii(c);
+            else if (transform == 3u && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) &&
+                     (!doc->length || !((doc->text[doc->length - 1u] >= 'a' && doc->text[doc->length - 1u] <= 'z') ||
+                                        (doc->text[doc->length - 1u] >= 'A' && doc->text[doc->length - 1u] <= 'Z') ||
+                                        (doc->text[doc->length - 1u] >= '0' && doc->text[doc->length - 1u] <= '9'))))
+                c = (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
             doc_append(doc, c, color, bg, flags, depth ? stack[depth].style.align : 0u);
         }
     }
     while (doc->length && (doc->text[doc->length - 1u] == ' ' || doc->text[doc->length - 1u] == '\n')) --doc->length;
     doc->text[doc->length] = '\0';
+}
+
+static void doc_append_alpha_counter(BrowserDocument *doc, uint32_t value,
+                                     uint32_t color, uint32_t bg, uint8_t flags,
+                                     uint8_t align, int upper)
+{
+    char digits[8];
+    uint32_t count = 0;
+    if (!value) value = 1u;
+    while (value && count < sizeof(digits)) {
+        uint32_t rem = (value - 1u) % 26u;
+        digits[count++] = (char)((upper ? 'A' : 'a') + rem);
+        value = (value - 1u) / 26u;
+    }
+    while (count) doc_append(doc, digits[--count], color, bg, flags, align);
 }
 
 int browser_engine_parse(BrowserDocument *doc, const char *html, const char *external_css, uint32_t default_color)
@@ -1051,6 +1192,61 @@ uint32_t browser_engine_collect_stylesheets(const char *html, char urls[][BROWSE
                 } else if (!self && (equal_ci(node.tag, "script") || equal_ci(node.tag, "style"))) {
                     skip_raw(html, &i, node.tag);
                 }
+            }
+        } else ++i;
+    }
+    return count;
+}
+
+static int classic_script_type(const char *type)
+{
+    char normalized[48];
+    uint32_t n = 0;
+    if (!type || !type[0]) return 1;
+    while (type[n] && type[n] != ';' && n + 1u < sizeof(normalized)) {
+        if (!is_space(type[n])) normalized[n] = lower_ascii(type[n]);
+        else normalized[n] = ' ';
+        ++n;
+    }
+    normalized[n] = '\0';
+    while (n && is_space(normalized[n - 1u])) normalized[--n] = '\0';
+    while (n && is_space(normalized[0])) {
+        memmove(normalized, normalized + 1u, n);
+        --n;
+    }
+    return !n || equal_ci(normalized, "text/javascript") ||
+           equal_ci(normalized, "application/javascript") ||
+           equal_ci(normalized, "text/ecmascript") ||
+           equal_ci(normalized, "application/ecmascript") ||
+           equal_ci(normalized, "application/x-javascript");
+}
+
+uint32_t browser_engine_collect_scripts(const char *html,
+                                       char urls[][BROWSER_ENGINE_URL_CAP],
+                                       uint32_t capacity)
+{
+    uint32_t i = 0, count = 0;
+    if (!html || !urls || !capacity) return 0;
+    while (html[i] && count < capacity) {
+        if (html[i] == '<') {
+            char tag[HTML_TAG_CAP];
+            int closing = 0, self = 0;
+            int r = read_tag(html, &i, tag, sizeof(tag), &closing, &self);
+            if (r == 1 && !closing) {
+                struct HtmlNode node;
+                char src[BROWSER_ENGINE_URL_CAP], type[48];
+                memset(&node, 0, sizeof(node));
+                parse_tag_fields(&node, tag);
+                type[0] = '\0';
+                (void)attr_read(node.attrs, "type", type, sizeof(type));
+                if (equal_ci(node.tag, "script") && classic_script_type(type) &&
+                    attr_read(node.attrs, "src", src, sizeof(src)) && src[0]) {
+                    strncpy(urls[count], src, BROWSER_ENGINE_URL_CAP - 1u);
+                    urls[count][BROWSER_ENGINE_URL_CAP - 1u] = '\0';
+                    ++count;
+                }
+                if (!self && (equal_ci(node.tag, "script") || equal_ci(node.tag, "style")))
+                    skip_raw(html, &i, node.tag);
             }
         } else ++i;
     }

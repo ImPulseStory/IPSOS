@@ -6,6 +6,7 @@
 #define BROWSER_ENGINE_TEXT_CAP 32768u
 #define BROWSER_ENGINE_LINK_CAP 64u
 #define BROWSER_ENGINE_URL_CAP  256u
+#define BROWSER_ENGINE_SCRIPT_CAP 8u
 #define BROWSER_BG_TRANSPARENT  0xFFFFFFFFu
 
 #define BROWSER_TEXT_BOLD      0x01u
@@ -35,6 +36,9 @@ int browser_engine_parse(BrowserDocument *document, const char *html,
 uint32_t browser_engine_collect_stylesheets(const char *html,
                                             char urls[][BROWSER_ENGINE_URL_CAP],
                                             uint32_t capacity);
+uint32_t browser_engine_collect_scripts(const char *html,
+                                       char urls[][BROWSER_ENGINE_URL_CAP],
+                                       uint32_t capacity);
 int browser_engine_find_base_href(const char *html, char *url, uint32_t capacity);
 int browser_engine_extract_title(const char *html, char *title, uint32_t capacity);
 

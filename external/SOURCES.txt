@@ -1,0 +1,11 @@
+Mbed TLS 4.1.2
+  Source: https://github.com/Mbed-TLS/mbedtls/releases/tag/mbedtls-4.1.2
+  Archive: mbedtls-4.1.2.tar.bz2
+  SHA-256: 392215e5e4846df04e2f4c4516079303bd73edde837d8f3e68fb4d4d7ddf0126
+  License: inspect upstream LICENSE before redistribution
+
+stb_image 2.34
+  Source: https://github.com/nothings/stb
+  File: stb_image.h
+  Version banner checked by fetch_optional_deps.sh
+  License: dual public-domain / MIT (license text is in the header)

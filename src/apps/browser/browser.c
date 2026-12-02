@@ -3,6 +3,8 @@
 #include "../../include/gfx.h"
 #include "../../include/keyboard.h"
 #include "../../include/net.h"
+#include "../net/http_client.h"
+#include "../net/tls_client.h"
 #include "../../include/task.h"
 #include "../../include/rtl8139.h"
 #include <stdint.h>
@@ -325,7 +327,7 @@ static void browser_fetch_task(void *arg)
     uint32_t size = 0;
     int result;
     (void)arg;
-    result = net_http_get(browser_fetch_url, browser_response,
+    result = ips_http_get(browser_fetch_url, browser_response,
                           sizeof(browser_response), &size);
     browser_fetch_size = size;
     browser_fetch_result = result;
@@ -398,7 +400,7 @@ static void browser_finish_fetch(void)
     if (result != 0) {
         switch (result) {
             case -1: strcpy(browser_status, "Invalid HTTP URL"); break;
-            case -2: strcpy(browser_status, "HTTPS requires TLS support (not implemented)"); break;
+            case -2: strcpy(browser_status, "Unsupported URL scheme"); break;
             case -3: strcpy(browser_status, "Network is not configured; waiting for DHCP"); break;
             case -4: strcpy(browser_status, "DNS lookup failed"); break;
             case -5: strcpy(browser_status, "ARP failed: gateway/host MAC not resolved"); break;
@@ -407,8 +409,16 @@ static void browser_finish_fetch(void)
             case -8: strcpy(browser_status, "TCP connected, but no HTTP response arrived"); break;
             case -9: snprintf(browser_status, sizeof(browser_status),
                               "RTL8139 unavailable (init error %d)", rtl8139_last_error()); break;
-            case -10: strcpy(browser_status, "Network service task is not running"); break;
-            case -11: strcpy(browser_status, "RTL8139 transmit failed; check TX counters with net"); break;
+            case -10:
+                if (strncmp(requested, "https://", 8u) == 0)
+                    snprintf(browser_status, sizeof(browser_status), "HTTPS/TLS: %s", ips_tls_last_error());
+                else
+                    strcpy(browser_status, "Network service task is not running");
+                break;
+            case -11: strcpy(browser_status, "HTTPS/TLS request write failed"); break;
+            case -12: strcpy(browser_status, "HTTPS/TLS response read failed"); break;
+            case -13: strcpy(browser_status, "HTTPS response exceeds the buffer limit"); break;
+            case -14: strcpy(browser_status, "HTTPS server returned an empty response"); break;
             default: snprintf(browser_status, sizeof(browser_status),
                               "HTTP transport error %d", result); break;
         }
@@ -433,17 +443,16 @@ static void browser_finish_fetch(void)
         if (status_code == 301 || status_code == 302 || status_code == 303 ||
             status_code == 307 || status_code == 308) {
             if (browser_header_value(headers, "Location", location, sizeof(location)) == 0) {
-                if (browser_redirect_count < 3u && strncmp(location, "http://", 7u) == 0) {
+                if (browser_redirect_count < 3u &&
+                    (strncmp(location, "http://", 7u) == 0 ||
+                     strncmp(location, "https://", 8u) == 0)) {
                     ++browser_redirect_count;
                     strncpy(browser_url, location, sizeof(browser_url) - 1u);
                     browser_url[sizeof(browser_url) - 1u] = '\0';
                     browser_start_fetch(location);
                     return;
                 }
-                if (strncmp(location, "https://", 8u) == 0)
-                    strcpy(browser_status, "Server redirected to HTTPS; TLS is not implemented");
-                else
-                    strcpy(browser_status, "Redirect target unsupported or redirect limit reached");
+                strcpy(browser_status, "Redirect target unsupported or redirect limit reached");
                 browser_text_length = 0u;
                 browser_text[0] = '\0';
                 browser_invalidate();
@@ -551,11 +560,11 @@ static void browser_render(Window_t *window)
     if (!browser_text_length) {
         gfx_draw_text(x + 12, y + BROWSER_PAGE_TOP, "IPSOS Browser", BROWSER_ACCENT);
         gfx_draw_text(x + 12, y + BROWSER_PAGE_TOP + 24,
-                      "Enter an http:// address above and press Enter.", BROWSER_TEXT);
+                      "Enter an http:// or https:// address above and press Enter.", BROWSER_TEXT);
         gfx_draw_text(x + 12, y + BROWSER_PAGE_TOP + 48,
                       "This first version renders readable HTML text only.", BROWSER_MUTED);
         gfx_draw_text(x + 12, y + BROWSER_PAGE_TOP + 72,
-                      "HTTPS / TLS, CSS layout and JavaScript are not implemented yet.", BROWSER_MUTED);
+                      "HTTP/HTTPS via TLS 1.2/1.3; advanced CSS and JavaScript are limited.", BROWSER_MUTED);
     }
 }
 

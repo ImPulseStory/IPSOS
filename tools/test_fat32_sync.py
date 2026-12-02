@@ -272,6 +272,20 @@ def test_corrupt_fails_closed(root: Path) -> None:
     raise AssertionError("corrupt unknown filesystem was accepted as an empty disk")
 
 
+
+def test_mbedtls_host_sources_are_not_synced() -> None:
+    require(fat.should_skip(Path("external/src/mbedtls/4.1.2/library/ssl_tls.c")),
+            "Mbed TLS host source checkout must not be copied into the 64 MiB guest image")
+    require(not fat.should_skip(Path("external/include/mbedtls/ssl.h")),
+            "staged Mbed TLS headers must be copied into the guest")
+    require(not fat.should_skip(Path("external/include/psa/crypto.h")),
+            "staged PSA headers must be copied into the guest")
+    require(not fat.should_skip(Path("external/lib/i386/libmbedtls.a")),
+            "prebuilt i386 TLS archives must be copied into the guest")
+    require(not fat.should_skip(Path("external/certs/cacert.pem")),
+            "CA trust bundle must be copied into the guest")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="ipsos-fat32-test-") as temp_name:
         root = Path(temp_name)
@@ -280,7 +294,8 @@ def main() -> int:
         test_v3_migration(root)
         test_unknown_blank_volume_fails_closed(root)
         test_corrupt_fails_closed(root)
-    print("FAT32 SYNC TESTS PASSED: format/geometry/MBR/FSInfo, read/write round-trip, UTF-8 LFN, binary files, IPSFS v2/v3 migration, backups, conflict guard, safe sync-from, unknown-volume and corrupt-volume refusal")
+        test_mbedtls_host_sources_are_not_synced()
+    print("FAT32 SYNC TESTS PASSED: format/geometry/MBR/FSInfo, read/write round-trip, UTF-8 LFN, binary files, IPSFS v2/v3 migration, backups, conflict guard, safe sync-from, unknown-volume and corrupt-volume refusal, Mbed TLS host-source exclusion")
     return 0
 
 
